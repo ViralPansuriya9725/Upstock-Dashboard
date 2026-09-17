@@ -968,7 +968,7 @@ SIGNALS_PAGE_TEMPLATE = """
             <td>{{ t.quantity }}</td>
             <td>Rs {{ "%.2f"|format(t.entry_premium) }}</td>
             <td>Rs {{ "%.2f"|format(t.current_premium) }}</td>
-            <td style="font-weight:bold;" class="{{ 'buy' if t.live_pnl >= 0 else 'sell' }}">Rs {{ "%+,.2f"|format(t.live_pnl) }}</td>
+            <td style="font-weight:bold;" class="{{ 'buy' if t.live_pnl >= 0 else 'sell' }}">Rs {{ "%+.2f"|format(t.live_pnl) }}</td>
             <td><span class="mode-badge {{ 'live' if t.mode == 'LIVE' else 'paper' }}">{{ t.mode }}</span></td>
             <td>
                 <form method="POST" action="/api/trades/{{ t.id }}/exit" style="display:inline;">
