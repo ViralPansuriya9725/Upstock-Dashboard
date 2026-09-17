@@ -1,0 +1,38 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.env
+.env.txt
+
+# Virtual environments & caches
+venv/
+.venv/
+env/
+__pycache__/
+*.pyc
+.cache/
+candle_cache/
+health_logs/
+.claude/
+
+# Database files
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs
+*.log
+
+# Trade states & temporary data
+*.json
+!package*.json
+!app/**/*.json
+
+# Large data and CSV files (downloaded dynamically)
+*.csv
+
+# OS files
+.DS_Store
+Thumbs.db
+

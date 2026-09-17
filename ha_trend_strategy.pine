@@ -1,0 +1,154 @@
+//@version=6
+// Heikin Ashi trend strategy
+//   Entry (all must be true):
+//     1. HA close > previous HA close ......... checked 3 bars back
+//     2. HA close > EMA 5 and EMA 13 .......... for 2 bars, checked 2 bars back
+//     3. ADX > 23 ............................. checked 1 bar back
+//     4. Volume > EMA 9 of volume ............. for the last 3 bars
+//   Exit:
+//     1. HA close < previous HA close ......... checked 2 bars back
+strategy("HA Trend (EMA 5/13 + ADX + Volume)", shorttitle="HA Trend", overlay=true,
+     initial_capital        = 100000,
+     default_qty_type       = strategy.percent_of_equity,
+     default_qty_value      = 100,
+     commission_type        = strategy.commission.percent,
+     commission_value       = 0.03,
+     slippage               = 1,
+     pyramiding             = 0,
+     process_orders_on_close= true,
+     calc_on_every_tick     = false)
+
+// ══════════════════════════ Inputs ══════════════════════════
+gSrc  = "Source"
+gEnt  = "Entry conditions"
+gExit = "Exit"
+gRisk = "Risk (optional)"
+gTime = "Backtest window"
+
+chartIsHA = input.bool(false, "Chart symbol is already Heikin Ashi", group = gSrc,
+     tooltip = "Leave OFF on a normal candlestick chart - HA values are computed internally. Turn ON only if the chart itself is a Heikin Ashi chart, to avoid converting twice.")
+emaOnHA   = input.bool(true,  "Build EMAs / volume EMA from HA close", group = gSrc,
+     tooltip = "ON = EMA 5/13 use the Heikin Ashi close. OFF = they use the real close.")
+
+// 1. HA close rising
+c1Len = input.int(1, "1. HA close > prev close - bars held", minval = 1, group = gEnt)
+c1Off = input.int(3, "1. ... bars back",                     minval = 0, group = gEnt)
+
+// 2. HA close above both EMAs
+emaFastLen = input.int(5,  "Fast EMA length", minval = 1, group = gEnt)
+emaSlowLen = input.int(13, "Slow EMA length", minval = 1, group = gEnt)
+c2Len = input.int(2, "2. HA close > EMA 5 & 13 - bars held", minval = 1, group = gEnt)
+c2Off = input.int(2, "2. ... bars back",                     minval = 0, group = gEnt)
+
+// 3. ADX
+adxDiLen  = input.int(14, "ADX DI length",  minval = 1, group = gEnt)
+adxSmooth = input.int(14, "ADX smoothing",  minval = 1, group = gEnt)
+adxThresh = input.float(23.0, "ADX threshold", step = 0.5, group = gEnt)
+c3Len = input.int(1, "3. ADX > threshold - bars held", minval = 1, group = gEnt)
+c3Off = input.int(1, "3. ... bars back",               minval = 0, group = gEnt)
+
+// 4. Volume
+volEmaLen = input.int(9, "Volume EMA length", minval = 1, group = gEnt)
+c4Len = input.int(3, "4. Volume > volume EMA - bars held", minval = 1, group = gEnt)
+c4Off = input.int(0, "4. ... bars back",                   minval = 0, group = gEnt)
+
+// Exit
+x1Len = input.int(1, "HA close < prev close - bars held", minval = 1, group = gExit)
+x1Off = input.int(2, "... bars back",                     minval = 0, group = gExit)
+
+useSL = input.bool(false, "Use stop loss",   group = gRisk)
+slPct = input.float(1.0, "Stop loss %",   minval = 0.01, step = 0.1, group = gRisk)
+useTP = input.bool(false, "Use take profit", group = gRisk)
+tpPct = input.float(2.0, "Take profit %", minval = 0.01, step = 0.1, group = gRisk)
+
+startTime = input.time(timestamp("01 Jan 2015 00:00 +0000"), "Start", group = gTime)
+endTime   = input.time(timestamp("01 Jan 2099 00:00 +0000"), "End",   group = gTime)
+inWindow  = time >= startTime and time <= endTime
+
+showHA   = input.bool(false, "Plot Heikin Ashi candles", group = gSrc)
+showEma  = input.bool(true,  "Plot EMAs",                group = gSrc)
+
+// ══════════════════════════ Heikin Ashi ══════════════════════════
+var float haOpen = na
+float haClose = chartIsHA ? close : (open + high + low + close) / 4
+haOpen := chartIsHA ? open : na(haOpen[1]) ? (open + close) / 2 : (haOpen[1] + haClose[1]) / 2
+float haHigh  = chartIsHA ? high : math.max(high, math.max(haOpen, haClose))
+float haLow   = chartIsHA ? low  : math.min(low,  math.min(haOpen, haClose))
+
+// ══════════════════════════ Indicators ══════════════════════════
+float emaSrc  = emaOnHA ? haClose : close
+float emaFast = ta.ema(emaSrc, emaFastLen)
+float emaSlow = ta.ema(emaSrc, emaSlowLen)
+float volEma  = ta.ema(volume, volEmaLen)
+[diPlus, diMinus, adxVal] = ta.dmi(adxDiLen, adxSmooth)
+
+// True when `cond` was true on every one of `len` bars, ending `off` bars back.
+held(bool cond, int len, int off) =>
+    bool ok = true
+    for i = off to off + len - 1
+        ok := ok and cond[i]
+    ok
+
+// ══════════════════════════ Conditions ══════════════════════════
+bool haRising  = haClose > haClose[1]
+bool aboveEmas = haClose > emaFast and haClose > emaSlow
+bool strongAdx = adxVal > adxThresh
+bool volHigh   = volume > volEma
+bool haFalling = haClose < haClose[1]
+
+bool cond1 = held(haRising,  c1Len, c1Off)
+bool cond2 = held(aboveEmas, c2Len, c2Off)
+bool cond3 = held(strongAdx, c3Len, c3Off)
+bool cond4 = held(volHigh,   c4Len, c4Off)
+
+bool longEntry = cond1 and cond2 and cond3 and cond4
+bool longExit  = held(haFalling, x1Len, x1Off)
+
+// ══════════════════════════ Orders ══════════════════════════
+if inWindow and longEntry and strategy.position_size == 0
+    strategy.entry("Long", strategy.long)
+
+if strategy.position_size > 0 and longExit
+    strategy.close("Long", comment = "HA down")
+
+if strategy.position_size > 0 and (useSL or useTP)
+    float stopPrice   = useSL ? strategy.position_avg_price * (1 - slPct / 100) : na
+    float profitPrice = useTP ? strategy.position_avg_price * (1 + tpPct / 100) : na
+    strategy.exit("Stop", "Long", stop = stopPrice, limit = profitPrice)
+
+// Flatten anything still open once the window closes
+if not inWindow and strategy.position_size != 0
+    strategy.close_all(comment = "Out of window")
+
+// ══════════════════════════ Plots ══════════════════════════
+plotcandle(showHA ? haOpen : na, showHA ? haHigh : na, showHA ? haLow : na, showHA ? haClose : na,
+     title = "Heikin Ashi", color = haClose >= haOpen ? color.new(color.teal, 0) : color.new(color.red, 0),
+     wickcolor = haClose >= haOpen ? color.teal : color.red,
+     bordercolor = haClose >= haOpen ? color.teal : color.red)
+
+plot(showEma ? emaFast : na, "EMA fast", color = color.orange, linewidth = 1)
+plot(showEma ? emaSlow : na, "EMA slow", color = color.blue,   linewidth = 1)
+
+plotshape(longEntry and strategy.position_size == 0 and inWindow, "Entry", shape.triangleup,
+     location.belowbar, color.new(color.green, 0), size = size.tiny)
+plotshape(longExit and strategy.position_size > 0, "Exit", shape.triangledown,
+     location.abovebar, color.new(color.red, 0), size = size.tiny)
+
+// ══════════════════════════ Condition monitor ══════════════════════════
+var table t = table.new(position.top_right, 2, 5, border_width = 1)
+
+row(int r, string label, bool ok) =>
+    table.cell(t, 0, r, label, text_color = color.white, text_size = size.small,
+         bgcolor = color.new(color.gray, 70), text_halign = text.align_left)
+    table.cell(t, 1, r, ok ? "OK" : "-", text_color = color.white, text_size = size.small,
+         bgcolor = ok ? color.new(color.green, 30) : color.new(color.red, 30))
+
+if barstate.islast
+    table.cell(t, 0, 0, "Entry checks", text_color = color.white, text_size = size.small,
+         bgcolor = color.new(color.blue, 30))
+    table.cell(t, 1, 0, longEntry ? "ALL" : "wait", text_color = color.white, text_size = size.small,
+         bgcolor = longEntry ? color.new(color.green, 20) : color.new(color.blue, 30))
+    row(1, "1 HA close rising", cond1)
+    row(2, "2 HA > EMA " + str.tostring(emaFastLen) + " & " + str.tostring(emaSlowLen), cond2)
+    row(3, "3 ADX > " + str.tostring(adxThresh), cond3)
+    row(4, "4 Vol > EMA " + str.tostring(volEmaLen), cond4)

@@ -1,0 +1,577 @@
+//@version=6
+// =============================================================================
+// NIFTY / BANKNIFTY Multi-Confirmation Signal Engine
+// -----------------------------------------------------------------------------
+// This is NOT a system that guarantees profits. "Score" / "Signal Strength"
+// describes how many configured, independent conditions currently agree with
+// each other — it is not a probability of winning and must never be shown or
+// read as one. Always backtest before trusting any threshold.
+//
+// Architecture: see docs/ARCHITECTURE.md in the upstox-paper-trader project.
+// This indicator sends its signals to that project's Flask webhook
+// (POST /api/webhook/tradingview) via alert(), matching the JSON schema
+// documented there exactly.
+//
+// Non-repainting discipline:
+//   - Higher-timeframe reads use a [1] offset inside request.security(), so
+//     only the last FULLY CLOSED higher-timeframe bar is ever used.
+//   - CONFIRMED signal state changes (BUY/SELL/EXIT/SETUP_CANCELLED) only
+//     evaluate on barstate.isconfirmed — never on an still-forming bar.
+//   - STOP_LOSS / TARGET_n / TRAILING_STOP are the one deliberate exception:
+//     once a trade is active, a real stop or target is a price level being
+//     physically touched — checking that intrabar (against the forming bar's
+//     high/low) is realistic risk management, not a discretionary call that
+//     could repaint. Each fires at most once via a `var bool` guard.
+//   - Every alert also carries bar_status: "CONFIRMED" or "EARLY" so nothing
+//     downstream can mistake one for the other.
+// =============================================================================
+indicator("NIFTY/BANKNIFTY Signal Engine", overlay=true, max_labels_count=500, max_lines_count=200)
+
+// =============================================================================
+// SETTINGS
+// =============================================================================
+instrumentLabel = input.string("NIFTY", "Instrument (must match this chart)", options=["NIFTY", "BANKNIFTY"], group="Connection")
+webhookSecret   = input.string("", "Webhook secret (paste from .env TRADINGVIEW_WEBHOOK_SECRET)", group="Connection", confirm=false)
+
+modeInput = input.string("BALANCED", "Signal mode", options=["STRICT", "BALANCED", "AGGRESSIVE"], group="Mode")
+strictMinScore     = input.int(80, "Strict: minimum score to confirm", group="Mode")
+balancedMinScore   = input.int(70, "Balanced: minimum score to confirm", group="Mode")
+aggressiveMinScore = input.int(55, "Aggressive: minimum score to confirm", group="Mode")
+preSignalMinScore  = input.int(60, "Minimum trend+momentum score to arm a PRE-signal", group="Mode")
+
+// --- A/I. Trend (EMA) ---
+emaFastLen = input.int(20, "EMA fast", group="Trend")
+emaMidLen  = input.int(50, "EMA mid", group="Trend")
+emaSlowLen = input.int(200, "EMA slow", group="Trend")
+slopeBars  = input.int(5, "EMA slope lookback (bars)", group="Trend")
+weightTrend = input.float(20, "Weight: Trend", group="Weights")
+
+// --- B/J/K. Momentum (RSI + MACD) ---
+rsiLen    = input.int(14, "RSI length", group="Momentum")
+rsiMid    = input.int(50, "RSI midline", group="Momentum")
+macdFast  = input.int(12, "MACD fast", group="Momentum")
+macdSlow  = input.int(26, "MACD slow", group="Momentum")
+macdSig   = input.int(9, "MACD signal", group="Momentum")
+weightMomentum = input.float(15, "Weight: Momentum", group="Weights")
+
+// --- H. VWAP ---
+vwapSlopeBars = input.int(3, "VWAP slope lookback (bars)", group="VWAP")
+weightVwap = input.float(15, "Weight: VWAP", group="Weights")
+
+// --- D. Volume ---
+volMaLen        = input.int(20, "Volume MA length", group="Volume")
+volSpikeMult    = input.float(1.2, "Relative-volume spike multiplier", step=0.1, group="Volume")
+lowVolumeRatio  = input.float(0.5, "Relative-volume floor (below = no-trade)", step=0.1, group="Volume")
+weightVolume = input.float(10, "Weight: Volume", group="Weights")
+
+// --- M. ADX / trend strength ---
+adxDiLen       = input.int(14, "ADX DI length", group="ADX")
+adxSmoothing   = input.int(14, "ADX smoothing", group="ADX")
+adxNoTrend     = input.float(15, "ADX < this = no-trend (avoid)", group="ADX")
+adxWeak        = input.float(20, "ADX weak threshold", group="ADX")
+adxDeveloping  = input.float(25, "ADX developing threshold", group="ADX")
+adxStrong      = input.float(35, "ADX strong threshold", group="ADX")
+weightAdx = input.float(10, "Weight: ADX", group="Weights")
+
+// --- L. ATR / volatility & risk ---
+atrLen        = input.int(14, "ATR length", group="Risk")
+atrSlMult     = input.float(1.5, "ATR multiplier for SL", step=0.1, group="Risk")
+slMethod      = input.string("ATR", "Stop-loss method", options=["ATR", "SWING", "VWAP", "FIXED_PCT", "HYBRID"], group="Risk")
+fixedSlPct    = input.float(0.5, "Fixed SL % (if FIXED_PCT/HYBRID)", step=0.1, group="Risk")
+riskRewardTarget = input.float(2.0, "Intended risk:reward (informational)", options=[1.5, 2.0, 2.5, 3.0], group="Risk")
+trailAfter    = input.string("TP1", "Start trailing after", options=["TP1", "TP2"], group="Risk")
+atrTrailMult  = input.float(1.0, "ATR multiplier for trailing stop", step=0.1, group="Risk")
+
+// --- Q/S. Market structure & S/R ---
+swingLen = input.int(5, "Swing high/low pivot length", group="Structure")
+weightStructure = input.float(15, "Weight: Market Structure", group="Weights")
+weightBreakout  = input.float(10, "Weight: Breakout", group="Weights")
+
+// --- O. Opening range ---
+orbMinutes = input.int(15, "Opening range minutes", options=[5, 15, 30], group="Opening Range")
+
+// --- S/T. Higher timeframe ---
+htfTimeframe = input.timeframe("60", "Higher timeframe (overall trend)", group="Multi-Timeframe")
+weightHtf = input.float(5, "Weight: Higher-Timeframe alignment", group="Weights")
+useConfirmationTf = input.bool(false, "Use an extra confirmation timeframe", group="Multi-Timeframe")
+confirmTimeframe  = input.timeframe("15", "Confirmation timeframe", group="Multi-Timeframe")
+useHtfConflictFilter = input.bool(true, "Block signals when HTF strongly disagrees (CONFLICT)", group="Multi-Timeframe")
+
+// --- Session filter ---
+useSessionFilter = input.bool(true, "Only confirm signals inside this session", group="Session")
+tradingSession    = input.session("0915-1530", "Session window (exchange time)", group="Session")
+
+// --- Pre-signal & cooldown ---
+maxPreSignalBars = input.int(20, "Cancel PRE-signal if not confirmed within N bars", group="Pre-Signal")
+breakoutProximityAtr = input.float(0.5, "PRE-signal: max ATR distance from breakout level", step=0.1, group="Pre-Signal")
+
+// --- Display ---
+showTable = input.bool(true, "Show score breakdown table", group="Display")
+showOverlays = input.bool(true, "Show EMA / VWAP / SL / TP plots", group="Display")
+
+// =============================================================================
+// A/I. TREND ENGINE
+// =============================================================================
+emaFast = ta.ema(close, emaFastLen)
+emaMid  = ta.ema(close, emaMidLen)
+emaSlow = ta.ema(close, emaSlowLen)
+
+trendBullish = emaFast > emaMid and emaMid > emaSlow
+trendBearish = emaFast < emaMid and emaMid < emaSlow
+emaSlopeUp   = emaFast - emaFast[slopeBars] > 0
+priceAboveFast = close > emaFast
+
+trendPts = 0.0
+trendPts += trendBullish ? weightTrend * 0.5 : trendBearish ? -weightTrend * 0.5 : 0.0
+trendPts += emaSlopeUp ? weightTrend * 0.25 : -weightTrend * 0.25
+trendPts += priceAboveFast ? weightTrend * 0.25 : -weightTrend * 0.25
+
+// =============================================================================
+// B/J/K. MOMENTUM ENGINE (RSI + MACD)
+// =============================================================================
+rsiValue = ta.rsi(close, rsiLen)
+[macdLine, macdSignalLine, macdHist] = ta.macd(close, macdFast, macdSlow, macdSig)
+macdHistRising = macdHist > macdHist[1]
+
+momentumPts = 0.0
+momentumPts += rsiValue > rsiMid ? weightMomentum / 3 : -weightMomentum / 3
+momentumPts += macdLine > macdSignalLine ? weightMomentum / 3 : -weightMomentum / 3
+momentumPts += macdHistRising ? weightMomentum / 3 : -weightMomentum / 3
+
+// =============================================================================
+// H. VWAP ENGINE (session-anchored, resets automatically each session)
+// =============================================================================
+vwapValue = ta.vwap(hlc3)
+vwapSlopeUp = vwapValue - vwapValue[vwapSlopeBars] > 0
+priceAboveVwap = close > vwapValue
+vwapDeviationPct = math.abs(close - vwapValue) / close * 100
+vwapNotExtended = vwapDeviationPct < 1.0  // arbitrary sanity guard against chasing an overextended move
+
+vwapPts = 0.0
+vwapPts += priceAboveVwap ? weightVwap * 0.5 : -weightVwap * 0.5
+vwapPts += vwapSlopeUp ? weightVwap * 0.3 : -weightVwap * 0.3
+vwapPts += vwapNotExtended ? (priceAboveVwap ? weightVwap * 0.2 : -weightVwap * 0.2) : 0.0
+
+// =============================================================================
+// D. VOLUME ENGINE
+// =============================================================================
+volMa = ta.sma(volume, volMaLen)
+relVol = volMa > 0 ? volume / volMa : 1.0
+relVolRising = relVol > relVol[1]
+candleUp = close >= open
+
+volStrength = math.min(relVol / volSpikeMult, 1.5) / 1.5  // 0..1
+volumePts = (candleUp ? 1 : -1) * volStrength * weightVolume
+
+// =============================================================================
+// M. ADX / TREND STRENGTH
+// =============================================================================
+[diPlus, diMinus, adxValue] = ta.dmi(adxDiLen, adxSmoothing)
+adxDirection = diPlus > diMinus ? 1 : -1
+adxStrengthFactor = adxValue < adxNoTrend ? 0.0 : adxValue < adxWeak ? 0.25 : adxValue < adxDeveloping ? 0.5 : adxValue < adxStrong ? 0.75 : 1.0
+adxPts = adxDirection * adxStrengthFactor * weightAdx
+
+// =============================================================================
+// L. ATR / VOLATILITY
+// =============================================================================
+atrValue = ta.atr(atrLen)
+
+// =============================================================================
+// Q. MARKET STRUCTURE — swing highs/lows, HH/HL/LH/LL, BOS/CHOCH
+// =============================================================================
+var float lastSwingHigh = na
+var float prevSwingHigh = na
+var float lastSwingLow  = na
+var float prevSwingLow  = na
+
+ph = ta.pivothigh(swingLen, swingLen)
+pl = ta.pivotlow(swingLen, swingLen)
+
+if not na(ph)
+    prevSwingHigh := lastSwingHigh
+    lastSwingHigh := ph
+if not na(pl)
+    prevSwingLow := lastSwingLow
+    lastSwingLow := pl
+
+structureBias = 0.0
+if not na(lastSwingHigh) and not na(prevSwingHigh) and not na(lastSwingLow) and not na(prevSwingLow)
+    higherHigh = lastSwingHigh > prevSwingHigh
+    higherLow  = lastSwingLow > prevSwingLow
+    lowerHigh  = lastSwingHigh < prevSwingHigh
+    lowerLow   = lastSwingLow < prevSwingLow
+    structureBias := (higherHigh and higherLow) ? 1.0 : (lowerHigh and lowerLow) ? -1.0 : 0.0
+
+bosUp   = not na(lastSwingHigh) and close > lastSwingHigh and close[1] <= lastSwingHigh
+bosDown = not na(lastSwingLow)  and close < lastSwingLow  and close[1] >= lastSwingLow
+chochBull = bosUp and structureBias < 0
+chochBear = bosDown and structureBias > 0
+
+structurePts = structureBias * weightStructure * 0.6
+structurePts += bosUp ? weightStructure * 0.4 : bosDown ? -weightStructure * 0.4 : 0.0
+structurePts := math.max(math.min(structurePts, weightStructure), -weightStructure)
+
+// =============================================================================
+// R. PREVIOUS DAY H/L/C + DAY OPEN (non-repainting: prior day only, offset [1])
+// =============================================================================
+[pdHigh, pdLow, pdClose, dayOpen] = request.security(syminfo.tickerid, "D", [high[1], low[1], close[1], open], lookahead=barmerge.lookahead_off)
+
+// =============================================================================
+// O. OPENING RANGE (resets on the first bar of each regular session)
+// =============================================================================
+var float orHigh = na
+var float orLow = na
+var int   barsIntoSession = 0
+
+if session.isfirstbar
+    orHigh := high
+    orLow := low
+    barsIntoSession := 0
+else
+    barsIntoSession += 1
+    minutesIntoSession = barsIntoSession * timeframe.multiplier
+    if minutesIntoSession <= orbMinutes
+        orHigh := math.max(orHigh, high)
+        orLow := math.min(orLow, low)
+
+// =============================================================================
+// P/S. BREAKOUT ENGINE — nearest key level from PDH/PDL, ORB, swing points
+// =============================================================================
+resistanceCandidates = array.from(pdHigh, orHigh, lastSwingHigh)
+supportCandidates    = array.from(pdLow, orLow, lastSwingLow)
+
+nearestResistance = 1e10
+for i = 0 to array.size(resistanceCandidates) - 1
+    v = array.get(resistanceCandidates, i)
+    if not na(v) and v > close and v < nearestResistance
+        nearestResistance := v
+nearestResistance := nearestResistance == 1e10 ? na : nearestResistance
+
+nearestSupport = -1e10
+for i = 0 to array.size(supportCandidates) - 1
+    v = array.get(supportCandidates, i)
+    if not na(v) and v < close and v > nearestSupport
+        nearestSupport := v
+nearestSupport := nearestSupport == -1e10 ? na : nearestSupport
+
+breakoutUp   = not na(nearestResistance) and close > nearestResistance and close[1] <= nearestResistance[1]
+breakoutDown = not na(nearestSupport)    and close < nearestSupport    and close[1] >= nearestSupport[1]
+
+// =============================================================================
+// T. HIGHER TIMEFRAME TREND (offset [1] = last CLOSED htf bar, non-repainting)
+// =============================================================================
+[htfEmaFast, htfEmaMid] = request.security(syminfo.tickerid, htfTimeframe, [ta.ema(close, emaFastLen)[1], ta.ema(close, emaMidLen)[1]], lookahead=barmerge.lookahead_off)
+htfBullish = htfEmaFast > htfEmaMid
+htfBearish = htfEmaFast < htfEmaMid
+htfPts = htfBullish ? weightHtf : htfBearish ? -weightHtf : 0.0
+
+confirmTfBullish = true
+confirmTfBearish = true
+if useConfirmationTf
+    confirmSignal = request.security(syminfo.tickerid, confirmTimeframe, ta.ema(close, emaFastLen)[1] > ta.ema(close, emaMidLen)[1] ? 1 : -1, lookahead=barmerge.lookahead_off)
+    confirmTfBullish := confirmSignal > 0
+    confirmTfBearish := confirmSignal < 0
+
+// Breakout quality: base for the break itself + volume + momentum + HTF alignment
+breakoutQualityUp = 0.4 + (relVol >= volSpikeMult ? 0.2 : 0.0) + (rsiValue > rsiMid ? 0.2 : 0.0) + (htfBullish ? 0.2 : 0.0)
+breakoutQualityDown = 0.4 + (relVol >= volSpikeMult ? 0.2 : 0.0) + (rsiValue < rsiMid ? 0.2 : 0.0) + (htfBearish ? 0.2 : 0.0)
+breakoutPts = breakoutUp ? breakoutQualityUp * weightBreakout : breakoutDown ? -breakoutQualityDown * weightBreakout : 0.0
+
+// =============================================================================
+// U. CANDLE CONFIRMATION — the confirming bar must actually close in the
+// signal's direction with real range, not a doji, else zero out breakout pts
+// =============================================================================
+candleRange = high - low
+candleBody  = math.abs(close - open)
+candleIsDecisive = candleRange > 0 and (candleBody / candleRange) > 0.35
+if not candleIsDecisive
+    breakoutPts := breakoutPts * 0.5
+
+// =============================================================================
+// SIGNAL SCORING SYSTEM
+// =============================================================================
+totalScore = trendPts + momentumPts + vwapPts + volumePts + adxPts + structurePts + breakoutPts + htfPts
+totalScore := math.max(math.min(totalScore, 100.0), -100.0)
+
+rawDirection = totalScore > 0 ? "BUY" : totalScore < 0 ? "SELL" : "NONE"
+score = math.round(math.abs(totalScore))
+
+scoreLabel = score < 40 ? "NO TRADE" : score < 55 ? "WEAK" : score < 70 ? "WATCH" : score < 80 ? "GOOD SETUP" : score < 90 ? "STRONG" : "VERY STRONG"
+
+// =============================================================================
+// F. MARKET REGIME
+// =============================================================================
+regime = adxValue < adxNoTrend ? "CHOPPY" : (adxValue >= adxDeveloping and trendBullish) ? "TRENDING_BULLISH" : (adxValue >= adxDeveloping and trendBearish) ? "TRENDING_BEARISH" : "RANGE"
+atrPctOfPrice = atrValue / close * 100
+highVolatility = atrPctOfPrice > (ta.sma(atrValue, 50) / close[50] * 100 * 1.5)
+
+// =============================================================================
+// 39. NO-TRADE FILTER — hard overrides, independent of score
+// =============================================================================
+minScoreForConfirm = modeInput == "STRICT" ? strictMinScore : modeInput == "AGGRESSIVE" ? aggressiveMinScore : balancedMinScore
+
+sessionOk = not useSessionFilter or not na(time(timeframe.period, tradingSession))
+
+htfConflict = useHtfConflictFilter and (
+     (rawDirection == "BUY" and htfBearish and adxValue >= adxDeveloping) or
+     (rawDirection == "SELL" and htfBullish and adxValue >= adxDeveloping))
+
+noTradeReason = ""
+isNoTrade = false
+if not sessionOk
+    isNoTrade := true
+    noTradeReason := "Outside configured trading session"
+else if regime == "CHOPPY"
+    isNoTrade := true
+    noTradeReason := "ADX below no-trend threshold — choppy market"
+else if relVol < lowVolumeRatio
+    isNoTrade := true
+    noTradeReason := "Extremely low relative volume"
+else if htfConflict
+    isNoTrade := true
+    noTradeReason := "CONFLICT: execution timeframe disagrees with higher timeframe"
+else if useConfirmationTf and ((rawDirection == "BUY" and not confirmTfBullish) or (rawDirection == "SELL" and not confirmTfBearish))
+    isNoTrade := true
+    noTradeReason := "Confirmation timeframe disagrees"
+else if score < 40
+    isNoTrade := true
+    noTradeReason := "Score below minimum (no trade)"
+
+// Strict mode's extra hard gates (beyond the score threshold)
+strictGatesOk = modeInput != "STRICT" or (htfBullish == (rawDirection == "BUY") and relVol >= volSpikeMult and adxValue >= adxDeveloping)
+
+canConfirm = not isNoTrade and score >= minScoreForConfirm and strictGatesOk
+
+// =============================================================================
+// 17/18. PRE-SIGNAL CONDITIONS (allowed to use intrabar state — EARLY)
+// =============================================================================
+trendMomentumScore = math.abs(trendPts) + math.abs(momentumPts)  // magnitude only, direction from rawDirection
+nearBreakoutLevel = (rawDirection == "BUY" and not na(nearestResistance) and (nearestResistance - close) <= atrValue * breakoutProximityAtr and close < nearestResistance) or
+     (rawDirection == "SELL" and not na(nearestSupport) and (close - nearestSupport) <= atrValue * breakoutProximityAtr and close > nearestSupport)
+
+preBuyCondition = not isNoTrade and rawDirection == "BUY" and not breakoutUp and
+     score >= preSignalMinScore and htfBullish and rsiValue > rsiMid and relVolRising and priceAboveVwap and nearBreakoutLevel
+preSellCondition = not isNoTrade and rawDirection == "SELL" and not breakoutDown and
+     score >= preSignalMinScore and htfBearish and rsiValue < rsiMid and relVolRising and not priceAboveVwap and nearBreakoutLevel
+
+// =============================================================================
+// 36. SIGNAL STATE MACHINE
+// =============================================================================
+var string state = "NEUTRAL"       // NEUTRAL, PRE_BUY, PRE_SELL, BUY_ACTIVE, SELL_ACTIVE
+var string signalId = ""
+var int    preSignalBarIndex = na
+var float  activeEntry = na
+var float  activeSL = na
+var float  activeTP1 = na
+var float  activeTP2 = na
+var float  activeTP3 = na
+var bool   tp1Hit = false
+var bool   tp2Hit = false
+var bool   tp3Hit = false
+var bool   trailingActive = false
+noPrice = float(na)  // typed na, used for events with no price levels — pre-declared once so buildAlertJson's parameter types resolve unambiguously across every call site
+
+newSignalId() =>
+    "SIG-" + instrumentLabel + "-" + str.format("{0,date,yyyyMMdd}", time) + "-" + str.format("{0,date,HHmmss}", time) + "-001"
+
+computeStopLoss(isLong) =>
+    swingRef = isLong ? (na(lastSwingLow) ? close - atrValue * atrSlMult : lastSwingLow - atrValue * 0.25) : (na(lastSwingHigh) ? close + atrValue * atrSlMult : lastSwingHigh + atrValue * 0.25)
+    atrRef = isLong ? close - atrValue * atrSlMult : close + atrValue * atrSlMult
+    vwapRef = isLong ? math.min(vwapValue, close - atrValue * 0.5) : math.max(vwapValue, close + atrValue * 0.5)
+    fixedRef = isLong ? close * (1 - fixedSlPct / 100) : close * (1 + fixedSlPct / 100)
+    hybridRef = isLong ? math.min(atrRef, swingRef) : math.max(atrRef, swingRef)  // whichever gives MORE room (safer, beyond structure)
+    slMethod == "ATR" ? atrRef : slMethod == "SWING" ? swingRef : slMethod == "VWAP" ? vwapRef : slMethod == "FIXED_PCT" ? fixedRef : hybridRef
+
+// Fields sent with every alert (declared once, reused by all event payloads)
+scoreBreakdownJson() =>
+    '{"trend":' + str.tostring(math.round(trendPts)) +
+     ',"momentum":' + str.tostring(math.round(momentumPts)) +
+     ',"vwap":' + str.tostring(math.round(vwapPts)) +
+     ',"volume":' + str.tostring(math.round(volumePts)) +
+     ',"adx":' + str.tostring(math.round(adxPts)) +
+     ',"structure":' + str.tostring(math.round(structurePts)) +
+     ',"breakout":' + str.tostring(math.round(breakoutPts)) +
+     ',"htf":' + str.tostring(math.round(htfPts)) + '}'
+
+buildAlertJson(eventType, barStatus, direction, entry, sl, tp1, tp2, tp3, reasonText) =>
+    '{' +
+     '"secret":"' + webhookSecret + '"' +
+     ',"signal_id":"' + signalId + '"' +
+     ',"event":"' + eventType + '"' +
+     ',"instrument":"' + instrumentLabel + '"' +
+     ',"exchange":"NSE"' +
+     ',"timeframe":"' + timeframe.period + '"' +
+     ',"timestamp":' + str.tostring(timenow) +
+     ',"bar_status":"' + barStatus + '"' +
+     ',"price":' + str.tostring(close) +
+     ',"signal_score":' + str.tostring(score) +
+     ',"direction":"' + direction + '"' +
+     ',"entry":' + (na(entry) ? "null" : str.tostring(entry)) +
+     ',"stop_loss":' + (na(sl) ? "null" : str.tostring(sl)) +
+     ',"target_1":' + (na(tp1) ? "null" : str.tostring(tp1)) +
+     ',"target_2":' + (na(tp2) ? "null" : str.tostring(tp2)) +
+     ',"target_3":' + (na(tp3) ? "null" : str.tostring(tp3)) +
+     ',"risk_reward":' + str.tostring(riskRewardTarget) +
+     ',"score_breakdown":' + scoreBreakdownJson() +
+     ',"reason":"' + reasonText + '"' +
+     '}'
+
+// --- Confirmed-signal transitions: bar-close only (non-repainting) ---
+if barstate.isconfirmed
+    // PRE-signal arming / cancellation
+    if state == "NEUTRAL" and preBuyCondition
+        state := "PRE_BUY"
+        signalId := newSignalId()
+        preSignalBarIndex := bar_index
+        alert(buildAlertJson("PRE_BUY", "EARLY", "BUY", noPrice, noPrice, noPrice, noPrice, noPrice, "Trend+momentum score " + str.tostring(score) + ", HTF bullish, approaching " + str.tostring(nearestResistance)), alert.freq_once_per_bar)
+    else if state == "NEUTRAL" and preSellCondition
+        state := "PRE_SELL"
+        signalId := newSignalId()
+        preSignalBarIndex := bar_index
+        alert(buildAlertJson("PRE_SELL", "EARLY", "SELL", noPrice, noPrice, noPrice, noPrice, noPrice, "Trend+momentum score " + str.tostring(score) + ", HTF bearish, approaching " + str.tostring(nearestSupport)), alert.freq_once_per_bar)
+
+    else if state == "PRE_BUY"
+        if breakoutUp and canConfirm and rawDirection == "BUY"
+            entryPx = close
+            slPx = computeStopLoss(true)
+            risk = entryPx - slPx
+            activeEntry := entryPx
+            activeSL := slPx
+            activeTP1 := entryPx + risk * 1
+            activeTP2 := entryPx + risk * 2
+            activeTP3 := entryPx + risk * 3
+            tp1Hit := false
+            tp2Hit := false
+            tp3Hit := false
+            trailingActive := false
+            state := "BUY_ACTIVE"
+            reasonTxt = "5M breakout with HTF bullish, price above VWAP, RSI " + str.tostring(math.round(rsiValue)) + ", ADX " + str.tostring(math.round(adxValue))
+            alert(buildAlertJson("BUY", "CONFIRMED", "BUY", activeEntry, activeSL, activeTP1, activeTP2, activeTP3, reasonTxt), alert.freq_once_per_bar_close)
+        else if not preBuyCondition or (bar_index - preSignalBarIndex) > maxPreSignalBars
+            state := "NEUTRAL"
+            alert(buildAlertJson("SETUP_CANCELLED", "CONFIRMED", "BUY", noPrice, noPrice, noPrice, noPrice, noPrice, "PRE-BUY conditions weakened before confirmation"), alert.freq_once_per_bar_close)
+
+    else if state == "PRE_SELL"
+        if breakoutDown and canConfirm and rawDirection == "SELL"
+            entryPx = close
+            slPx = computeStopLoss(false)
+            risk = slPx - entryPx
+            activeEntry := entryPx
+            activeSL := slPx
+            activeTP1 := entryPx - risk * 1
+            activeTP2 := entryPx - risk * 2
+            activeTP3 := entryPx - risk * 3
+            tp1Hit := false
+            tp2Hit := false
+            tp3Hit := false
+            trailingActive := false
+            state := "SELL_ACTIVE"
+            reasonTxt = "5M breakdown with HTF bearish, price below VWAP, RSI " + str.tostring(math.round(rsiValue)) + ", ADX " + str.tostring(math.round(adxValue))
+            alert(buildAlertJson("SELL", "CONFIRMED", "SELL", activeEntry, activeSL, activeTP1, activeTP2, activeTP3, reasonTxt), alert.freq_once_per_bar_close)
+        else if not preSellCondition or (bar_index - preSignalBarIndex) > maxPreSignalBars
+            state := "NEUTRAL"
+            alert(buildAlertJson("SETUP_CANCELLED", "CONFIRMED", "SELL", noPrice, noPrice, noPrice, noPrice, noPrice, "PRE-SELL conditions weakened before confirmation"), alert.freq_once_per_bar_close)
+
+    // Trend-reversal exit while a trade is active (opposite confirmed signal, momentum/VWAP/structure reversal)
+    else if state == "BUY_ACTIVE" and (rawDirection == "SELL" and canConfirm or chochBear)
+        state := "NEUTRAL"
+        alert(buildAlertJson("EXIT", "CONFIRMED", "BUY", activeEntry, activeSL, noPrice, noPrice, noPrice, "Opposite signal / structure reversal"), alert.freq_once_per_bar_close)
+    else if state == "SELL_ACTIVE" and (rawDirection == "BUY" and canConfirm or chochBull)
+        state := "NEUTRAL"
+        alert(buildAlertJson("EXIT", "CONFIRMED", "SELL", activeEntry, activeSL, noPrice, noPrice, noPrice, "Opposite signal / structure reversal"), alert.freq_once_per_bar_close)
+
+// --- Stop-loss / target monitoring: intrabar, against the forming bar's
+// high/low, so a real touch is caught immediately rather than delayed to
+// bar close. Each event is guarded by its own var flag so it fires once. ---
+if state == "BUY_ACTIVE"
+    if low <= activeSL
+        state := "NEUTRAL"
+        alert(buildAlertJson("STOP_LOSS", "CONFIRMED", "BUY", activeEntry, activeSL, noPrice, noPrice, noPrice, "Stop-loss hit"), alert.freq_once_per_bar)
+    else if not tp3Hit and high >= activeTP3
+        tp3Hit := true
+        state := "NEUTRAL"
+        alert(buildAlertJson("TARGET_3", "CONFIRMED", "BUY", activeEntry, activeSL, activeTP1, activeTP2, activeTP3, "Target 3 (3R) hit"), alert.freq_once_per_bar)
+    else if not tp2Hit and high >= activeTP2
+        tp2Hit := true
+        if trailAfter == "TP2"
+            trailingActive := true
+        alert(buildAlertJson("TARGET_2", "CONFIRMED", "BUY", activeEntry, activeSL, activeTP1, activeTP2, activeTP3, "Target 2 (2R) hit"), alert.freq_once_per_bar)
+    else if not tp1Hit and high >= activeTP1
+        tp1Hit := true
+        if trailAfter == "TP1"
+            activeSL := activeEntry  // move to breakeven
+            trailingActive := true
+        alert(buildAlertJson("TARGET_1", "CONFIRMED", "BUY", activeEntry, activeSL, activeTP1, activeTP2, activeTP3, "Target 1 (1R) hit" + (trailAfter == "TP1" ? ", SL moved to breakeven" : "")), alert.freq_once_per_bar)
+    else if trailingActive
+        newTrailSl = high - atrValue * atrTrailMult
+        if newTrailSl > activeSL
+            activeSL := newTrailSl
+            alert(buildAlertJson("TRAILING_STOP", "CONFIRMED", "BUY", activeEntry, activeSL, activeTP1, activeTP2, activeTP3, "Trailing stop moved to " + str.tostring(activeSL)), alert.freq_once_per_bar)
+
+if state == "SELL_ACTIVE"
+    if high >= activeSL
+        state := "NEUTRAL"
+        alert(buildAlertJson("STOP_LOSS", "CONFIRMED", "SELL", activeEntry, activeSL, noPrice, noPrice, noPrice, "Stop-loss hit"), alert.freq_once_per_bar)
+    else if not tp3Hit and low <= activeTP3
+        tp3Hit := true
+        state := "NEUTRAL"
+        alert(buildAlertJson("TARGET_3", "CONFIRMED", "SELL", activeEntry, activeSL, activeTP1, activeTP2, activeTP3, "Target 3 (3R) hit"), alert.freq_once_per_bar)
+    else if not tp2Hit and low <= activeTP2
+        tp2Hit := true
+        if trailAfter == "TP2"
+            trailingActive := true
+        alert(buildAlertJson("TARGET_2", "CONFIRMED", "SELL", activeEntry, activeSL, activeTP1, activeTP2, activeTP3, "Target 2 (2R) hit"), alert.freq_once_per_bar)
+    else if not tp1Hit and low <= activeTP1
+        tp1Hit := true
+        if trailAfter == "TP1"
+            activeSL := activeEntry
+            trailingActive := true
+        alert(buildAlertJson("TARGET_1", "CONFIRMED", "SELL", activeEntry, activeSL, activeTP1, activeTP2, activeTP3, "Target 1 (1R) hit" + (trailAfter == "TP1" ? ", SL moved to breakeven" : "")), alert.freq_once_per_bar)
+    else if trailingActive
+        newTrailSl = low + atrValue * atrTrailMult
+        if newTrailSl < activeSL
+            activeSL := newTrailSl
+            alert(buildAlertJson("TRAILING_STOP", "CONFIRMED", "SELL", activeEntry, activeSL, activeTP1, activeTP2, activeTP3, "Trailing stop moved to " + str.tostring(activeSL)), alert.freq_once_per_bar)
+
+// =============================================================================
+// DISPLAY
+// =============================================================================
+plot(showOverlays ? emaFast : na, "EMA Fast", color=color.new(color.aqua, 0))
+plot(showOverlays ? emaMid : na, "EMA Mid", color=color.new(color.orange, 0))
+plot(showOverlays ? emaSlow : na, "EMA Slow", color=color.new(color.gray, 0))
+plot(showOverlays ? vwapValue : na, "VWAP", color=color.new(color.yellow, 0), linewidth=1)
+plot(showOverlays and state == "BUY_ACTIVE" ? activeSL : showOverlays and state == "SELL_ACTIVE" ? activeSL : na, "Active SL", color=color.new(color.red, 0), style=plot.style_circles)
+plot(showOverlays and state == "BUY_ACTIVE" ? activeTP1 : showOverlays and state == "SELL_ACTIVE" ? activeTP1 : na, "Active TP1", color=color.new(color.lime, 0), style=plot.style_circles)
+
+plotshape(state == "PRE_BUY" and state[1] != "PRE_BUY", "PRE-BUY", shape.triangleup, location.belowbar, color.new(color.yellow, 0), size=size.small, text="PRE-BUY")
+plotshape(state == "PRE_SELL" and state[1] != "PRE_SELL", "PRE-SELL", shape.triangledown, location.abovebar, color.new(color.orange, 0), size=size.small, text="PRE-SELL")
+plotshape(state == "BUY_ACTIVE" and state[1] != "BUY_ACTIVE", "BUY", shape.triangleup, location.belowbar, color.new(color.green, 0), size=size.normal, text="BUY")
+plotshape(state == "SELL_ACTIVE" and state[1] != "SELL_ACTIVE", "SELL", shape.triangledown, location.abovebar, color.new(color.red, 0), size=size.normal, text="SELL")
+
+var table infoTable = table.new(position.top_right, 2, 12, bgcolor=color.new(color.black, 15), border_width=1, border_color=color.gray)
+if showTable and barstate.islast
+    dirColor = rawDirection == "BUY" ? color.lime : rawDirection == "SELL" ? color.red : color.gray
+    table.cell(infoTable, 0, 0, "State", text_color=color.white, bgcolor=color.new(color.gray, 60))
+    table.cell(infoTable, 1, 0, state, text_color=dirColor, bgcolor=color.new(color.gray, 60))
+    table.cell(infoTable, 0, 1, "Score", text_color=color.white)
+    table.cell(infoTable, 1, 1, str.tostring(score) + " (" + scoreLabel + ")", text_color=dirColor)
+    table.cell(infoTable, 0, 2, "Direction", text_color=color.white)
+    table.cell(infoTable, 1, 2, rawDirection, text_color=dirColor)
+    table.cell(infoTable, 0, 3, "Regime", text_color=color.white)
+    table.cell(infoTable, 1, 3, regime, text_color=color.white)
+    table.cell(infoTable, 0, 4, "Trend", text_color=color.white)
+    table.cell(infoTable, 1, 4, str.tostring(math.round(trendPts)), text_color=color.white)
+    table.cell(infoTable, 0, 5, "Momentum", text_color=color.white)
+    table.cell(infoTable, 1, 5, str.tostring(math.round(momentumPts)), text_color=color.white)
+    table.cell(infoTable, 0, 6, "VWAP", text_color=color.white)
+    table.cell(infoTable, 1, 6, str.tostring(math.round(vwapPts)), text_color=color.white)
+    table.cell(infoTable, 0, 7, "Volume", text_color=color.white)
+    table.cell(infoTable, 1, 7, str.tostring(math.round(volumePts)), text_color=color.white)
+    table.cell(infoTable, 0, 8, "ADX", text_color=color.white)
+    table.cell(infoTable, 1, 8, str.tostring(math.round(adxPts)) + " (" + str.tostring(math.round(adxValue)) + ")", text_color=color.white)
+    table.cell(infoTable, 0, 9, "Structure", text_color=color.white)
+    table.cell(infoTable, 1, 9, str.tostring(math.round(structurePts)), text_color=color.white)
+    table.cell(infoTable, 0, 10, "Breakout", text_color=color.white)
+    table.cell(infoTable, 1, 10, str.tostring(math.round(breakoutPts)), text_color=color.white)
+    table.cell(infoTable, 0, 11, "HTF", text_color=color.white)
+    table.cell(infoTable, 1, 11, str.tostring(math.round(htfPts)) + (htfConflict ? " CONFLICT" : ""), text_color=htfConflict ? color.orange : color.white)

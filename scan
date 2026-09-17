@@ -1,0 +1,9 @@
+#!/bin/bash
+# Intraday screener CLI — scan for 9:15 AM volume + buying setups
+# Usage:
+#   ./scan                              # Default: volume 1.5x, RSI > 50, top 50 stocks
+#   ./scan --min-volume 2.0             # Stricter volume filter
+#   ./scan --rsi-threshold 60           # Only overbought (RSI > 60)
+#   ./scan --limit 20                   # Show top 20 instead of 50
+
+python3 intraday_screener.py "$@"
