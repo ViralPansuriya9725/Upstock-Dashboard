@@ -104,7 +104,7 @@ Open your browser to:
      "instrument": "NIFTY",
      "timeframe": "15",
      "price": {{close}},
-     "timestamp": "{{time}}",
+     "timestamp": "{{timenow}}",
      "source": "ema_adx_strategy"
    }
    ```
