@@ -1,0 +1,402 @@
+//@version=6
+indicator("Algo Buy Strategy (CE/PE Option Simulator)", shorttitle = "AlgoBuy", overlay = true, max_labels_count = 500)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 1. Entry Toggles
+// ═════════════════════════════════════════════════════════════════════════════
+grpET = "1. Entry Toggles"
+useEmaCross    = input.bool(true,  "EMA Crossover",             group = grpET)
+useVolFilter   = input.bool(true,  "Volume Surge Filter",       group = grpET)
+useAdxFilter   = input.bool(true,  "ADX Strength Filter",       group = grpET)
+useSwingBreak  = input.bool(true,  "Swing High/Low Break",      group = grpET)
+useEmaSlope    = input.bool(false, "EMA Slope Filter",          group = grpET)
+useAdxRising   = input.bool(false, "ADX Rising",                group = grpET)
+useDiDirection = input.bool(false, "DI Direction (+DI vs -DI)", group = grpET)
+useVolSma      = input.bool(false, "Volume >= Volume SMA",      group = grpET)
+useCandleBody  = input.bool(false, "Strong Candle Body",        group = grpET)
+useEmaBias     = input.bool(false, "Prev Close vs Bias EMA",    group = grpET)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 2. Exit Toggles
+// ═════════════════════════════════════════════════════════════════════════════
+grpXT = "2. Exit Toggles"
+useSl      = input.bool(true,  "Stop Loss",             group = grpXT)
+useTrail   = input.bool(true,  "Trailing Stop",         group = grpXT)
+useT1      = input.bool(true,  "Target 1 (mark only)",  group = grpXT)
+useT2      = input.bool(true,  "Target 2 (exit)",       group = grpXT)
+useSmaExit = input.bool(false, "SMA Cross Exit",        group = grpXT)
+useEod     = input.bool(true,  "End-of-Day Square-off", group = grpXT)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 3. Entry Parameters
+// ═════════════════════════════════════════════════════════════════════════════
+grpEP = "3. Entry Parameters"
+emaFastLen    = input.int(9,      "Fast EMA Length",            minval = 1, group = grpEP)
+emaSlowLen    = input.int(21,     "Slow EMA Length",            minval = 1, group = grpEP)
+crossFresh    = input.bool(true,  "Require Fresh Cross",        group = grpEP)
+crossLookback = input.int(1,      "Cross Lookback (bars)",      minval = 1, group = grpEP)
+volCurBars    = input.int(1,      "Current Volume Bars",        minval = 1, group = grpEP)
+volAvgBars    = input.int(5,      "Baseline Volume Bars",       minval = 1, group = grpEP)
+volMult       = input.float(1.0,  "Volume Multiplier",          minval = 0, step = 0.1, group = grpEP)
+adxLen        = input.int(14,     "ADX / ATR Length",           minval = 1, group = grpEP)
+adxThr        = input.float(23.0, "ADX Threshold",              minval = 0, group = grpEP)
+swingLen      = input.int(7,      "Swing Lookback",             minval = 1, group = grpEP)
+slopeOnSlow   = input.bool(true,  "Slope on Slow EMA",          group = grpEP)
+slopeBars     = input.int(3,      "Slope Bars",                 minval = 1, group = grpEP)
+slopeInAtr    = input.bool(true,  "Slope in ATR units (else %)", group = grpEP)
+slopeMin      = input.float(0.10, "Min Slope",                  step = 0.01, group = grpEP)
+volSmaLen     = input.int(9,      "Volume SMA Length",          minval = 1, group = grpEP)
+bodyPct       = input.float(30.0, "Close Within Top/Bottom %",  minval = 0, maxval = 100, group = grpEP)
+emaBiasLen    = input.int(9,      "Bias EMA Length",            minval = 1, group = grpEP)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 4. Exit Parameters
+// ═════════════════════════════════════════════════════════════════════════════
+grpXP = "4. Exit Parameters"
+slPct      = input.float(20.0, "Stop Loss %",          minval = 0, group = grpXP)
+trailStep  = input.float(5.0,  "Trail Step % (gain)",  minval = 0.01, group = grpXP)
+trailMove  = input.float(5.0,  "Trail Move % (SL)",    minval = 0, group = grpXP)
+t1Pct      = input.float(10.0, "Target 1 %",           minval = 0, group = grpXP)
+t2Pct      = input.float(25.0, "Target 2 %",           minval = 0, group = grpXP)
+smaExitLen = input.int(9,      "SMA Exit Length",      minval = 1, group = grpXP)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 5. Session Parameters
+// ═════════════════════════════════════════════════════════════════════════════
+grpSP = "5. Session Parameters"
+useSession = input.bool(true, "Use Session Window",       group = grpSP)
+tradeStart = input.int(915,   "Trade Start (HHMM)",       group = grpSP)
+lastEntry  = input.int(1455,  "Last Entry (HHMM)",        group = grpSP)
+squareOff  = input.int(1510,  "Square-off (HHMM)",        group = grpSP)
+warmupBars = input.int(60,    "Warm-up Bars",             minval = 0, group = grpSP)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 6. Simulated Option Premium Parameters
+// ═════════════════════════════════════════════════════════════════════════════
+grpSim = "6. Simulated Option Premium"
+onlyIfFlat = input.bool(true,   "Only Enter If Flat",        group = grpSim)
+simPremPct = input.float(0.5,   "Premium % of Spot",         minval = 0, step = 0.05, group = grpSim)
+simDelta   = input.float(0.5,   "Delta",                     minval = 0, maxval = 1, step = 0.05, group = grpSim)
+simTheta   = input.float(0.05,  "Theta % per Bar",           minval = 0, step = 0.01, group = grpSim)
+tickSz     = input.float(0.05,  "Option Tick Size",          minval = 0.0001, group = grpSim)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 7. Display Parameters
+// ═════════════════════════════════════════════════════════════════════════════
+grpD = "7. Display"
+markerStyle = input.string("Labels", "Marker Style", options = ["Labels", "Shapes"], group = grpD)
+onClose     = input.bool(true,  "Signal on Bar Close Only", group = grpD)
+showEma     = input.bool(true,  "Show EMAs",                group = grpD)
+showSwing   = input.bool(true,  "Show Swing High/Low",      group = grpD)
+showExits   = input.bool(true,  "Show Exit Markers",        group = grpD)
+entryTxtSz  = input.string("normal", "Entry Text Size", options = ["tiny", "small", "normal", "large", "huge"], group = grpD)
+exitTxtSz   = input.string("small",  "Exit Text Size",  options = ["tiny", "small", "normal", "large", "huge"], group = grpD)
+labelOffset = input.float(0.8, "Label Offset (ATR)",  minval = 0, step = 0.1, group = grpD)
+stackGap    = input.float(0.7, "Stack Gap (ATR)",     minval = 0, step = 0.1, group = grpD)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Helpers
+// ═════════════════════════════════════════════════════════════════════════════
+tickRound(float x) =>
+    math.round(x / tickSz) * tickSz
+
+sizeOf(string s) =>
+    s == "tiny" ? size.tiny : s == "small" ? size.small : s == "large" ? size.large : s == "huge" ? size.huge : size.normal
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Indicators
+// ═════════════════════════════════════════════════════════════════════════════
+emaF    = ta.ema(close, emaFastLen)
+emaS    = ta.ema(close, emaSlowLen)
+emaBias = ta.ema(close, emaBiasLen)
+smaExit = ta.sma(close, smaExitLen)
+volSma  = ta.sma(volume, volSmaLen)
+
+// ATR: EMA-smoothed true range (matches the Python ewm(span=adxLen))
+atrVal = ta.ema(ta.tr(true), adxLen)
+
+// DMI / ADX (Wilder / RMA smoothing)
+[plusDI, minusDI, adxVal] = ta.dmi(adxLen, adxLen)
+
+// Swing high/low of the previous N bars (excluding current)
+swingHigh = ta.highest(high[1], swingLen)
+swingLow  = ta.lowest(low[1], swingLen)
+
+// EMA crossover + bars since cross
+upX     = ta.crossover(emaF, emaS)
+dnX     = ta.crossunder(emaF, emaS)
+sinceUp = nz(ta.barssince(upX), 1000000)
+sinceDn = nz(ta.barssince(dnX), 1000000)
+
+emaCallOk = emaF > emaS and (not crossFresh or sinceUp < crossLookback)
+emaPutOk  = emaF < emaS and (not crossFresh or sinceDn < crossLookback)
+
+// Volume
+volCur  = ta.sma(volume, volCurBars)
+volAvg  = ta.sma(volume, volAvgBars)
+volBase = volAvg[volCurBars]
+
+// Candle body
+rng        = high - low
+strongBull = rng > 0 and close >= high - rng * bodyPct / 100.0
+strongBear = rng > 0 and close <= low + rng * bodyPct / 100.0
+
+// EMA slope
+slopeSrc = slopeOnSlow ? emaS : emaF
+slopeChg = (slopeSrc - slopeSrc[slopeBars]) / slopeBars
+slopeVal = slopeInAtr ? slopeChg / math.max(atrVal, 0.0001) : slopeChg / slopeSrc * 100.0
+
+// SMA technical exit triggers
+smaXunder = ta.crossunder(close, smaExit)
+smaXover  = ta.crossover(close, smaExit)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Signal evaluation
+// ═════════════════════════════════════════════════════════════════════════════
+passEmaCE   = not useEmaCross    or emaCallOk
+passEmaPE   = not useEmaCross    or emaPutOk
+passVol     = not useVolFilter   or volCur > volBase * volMult
+passAdx     = not useAdxFilter   or adxVal > adxThr
+passBrkCE   = not useSwingBreak  or close > swingHigh
+passBrkPE   = not useSwingBreak  or close < swingLow
+passSlopeCE = not useEmaSlope    or slopeVal >= slopeMin
+passSlopePE = not useEmaSlope    or slopeVal <= -slopeMin
+passAdxRise = not useAdxRising   or adxVal > adxVal[1]
+passDiCE    = not useDiDirection or plusDI > minusDI
+passDiPE    = not useDiDirection or plusDI < minusDI
+passVolSma  = not useVolSma      or volume >= volSma
+passBodyCE  = not useCandleBody  or strongBull
+passBodyPE  = not useCandleBody  or strongBear
+passBiasCE  = not useEmaBias     or close[1] > emaBias[1]
+passBiasPE  = not useEmaBias     or close[1] < emaBias[1]
+
+rawCE = passEmaCE and passVol and passAdx and passBrkCE and passSlopeCE and passAdxRise and passDiCE and passVolSma and passBodyCE and passBiasCE
+rawPE = passEmaPE and passVol and passAdx and passBrkPE and passSlopePE and passAdxRise and passDiPE and passVolSma and passBodyPE and passBiasPE
+
+bothSides = rawCE and rawPE
+warmOk    = bar_index >= warmupBars
+confirmOk = not onClose or barstate.isconfirmed
+
+callSig = rawCE and not bothSides and warmOk and confirmOk
+putSig  = rawPE and not bothSides and warmOk and confirmOk
+
+// Session (exchange timezone, bar open time)
+hhmm        = hour(time) * 100 + minute(time)
+isSquare    = useSession and useEod and hhmm >= squareOff
+entryWindow = not isSquare and (not useSession or (hhmm >= tradeStart and hhmm <= lastEntry))
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Simulated option premium – intra-bar path: open → worst → best → close
+// ═════════════════════════════════════════════════════════════════════════════
+simStep(float sgn, bool isOpen, float p0, float entryVal, float s0, int held, float initSL, float slIn, float hwIn, bool t1In) =>
+    bool  op   = isOpen
+    float sl   = slIn
+    float hw   = hwIn
+    bool  t1   = t1In
+    bool  xSL  = false
+    bool  xTSL = false
+    bool  xT1  = false
+    bool  xT2  = false
+    if op
+        float p1 = sgn > 0 ? low : high
+        float p2 = sgn > 0 ? high : low
+        for k = 0 to 3
+            if op
+                float px    = k == 0 ? open : k == 1 ? p1 : k == 2 ? p2 : close
+                float decay = p0 * (simTheta / 100.0) * held
+                float prem  = math.max(p0 + simDelta * sgn * (px - s0) - decay, 0.05)
+                if prem <= sl
+                    xTSL := sl > initSL + 0.000001
+                    xSL  := not xTSL
+                    op   := false
+                else
+                    if useTrail and prem > hw
+                        hw := prem
+                        float gainPct = (prem / entryVal - 1.0) * 100.0
+                        int   steps   = int(math.floor(gainPct / trailStep + 0.000001))
+                        if steps > 0
+                            float candSl = tickRound(entryVal * (1.0 - slPct / 100.0 + steps * trailMove / 100.0))
+                            sl := math.max(sl, candSl)
+                    float t1Lvl = tickRound(entryVal * (1.0 + t1Pct / 100.0))
+                    if useT1 and not t1 and prem >= t1Lvl
+                        t1  := true
+                        xT1 := true
+                    float t2Lvl = tickRound(entryVal * (1.0 + t2Pct / 100.0))
+                    if useT2 and prem >= t2Lvl
+                        xT2 := true
+                        op  := false
+    [op, sl, hw, t1, xSL, xTSL, xT1, xT2]
+
+// CE state
+var bool  ceOpen   = false
+var float cePrem0  = 0.0
+var float ceEntry  = 0.0
+var float ceSpot0  = 0.0
+var int   ceBar0   = 0
+var float ceInitSL = 0.0
+var float ceSL     = 0.0
+var float ceHW     = 0.0
+var bool  ceT1     = false
+
+// PE state
+var bool  peOpen   = false
+var float pePrem0  = 0.0
+var float peEntry  = 0.0
+var float peSpot0  = 0.0
+var int   peBar0   = 0
+var float peInitSL = 0.0
+var float peSL     = 0.0
+var float peHW     = 0.0
+var bool  peT1     = false
+
+[ceOp, ceSlN, ceHwN, ceT1N, ceExSL, ceExTSL, ceExT1, ceExT2] = simStep(1.0, ceOpen, cePrem0, ceEntry, ceSpot0, bar_index - ceBar0, ceInitSL, ceSL, ceHW, ceT1)
+ceOpen := ceOp
+ceSL   := ceSlN
+ceHW   := ceHwN
+ceT1   := ceT1N
+
+[peOp, peSlN, peHwN, peT1N, peExSL, peExTSL, peExT1, peExT2] = simStep(-1.0, peOpen, pePrem0, peEntry, peSpot0, bar_index - peBar0, peInitSL, peSL, peHW, peT1)
+peOpen := peOp
+peSL   := peSlN
+peHW   := peHwN
+peT1   := peT1N
+
+bool buyCE   = false
+bool buyPE   = false
+bool ceExSma = false
+bool peExSma = false
+bool ceExEod = false
+bool peExEod = false
+
+// Technical SMA exit
+if useSmaExit and ceOpen and smaXunder
+    ceOpen  := false
+    ceExSma := true
+if useSmaExit and peOpen and smaXover
+    peOpen  := false
+    peExSma := true
+
+// Intraday square-off
+if isSquare and ceOpen
+    ceOpen  := false
+    ceExEod := true
+if isSquare and peOpen
+    peOpen  := false
+    peExEod := true
+
+// New entries
+if entryWindow
+    if callSig and not (onlyIfFlat and ceOpen)
+        buyCE := true
+        if not ceOpen
+            ceOpen   := true
+            cePrem0  := math.max(simPremPct / 100.0 * close, 0.05)
+            ceEntry  := tickRound(cePrem0)
+            ceSpot0  := close
+            ceBar0   := bar_index
+            ceInitSL := useSl ? tickRound(ceEntry * (1.0 - slPct / 100.0)) : 0.0
+            ceSL     := ceInitSL
+            ceHW     := ceEntry
+            ceT1     := false
+    if putSig and not (onlyIfFlat and peOpen)
+        buyPE := true
+        if not peOpen
+            peOpen   := true
+            pePrem0  := math.max(simPremPct / 100.0 * close, 0.05)
+            peEntry  := tickRound(pePrem0)
+            peSpot0  := close
+            peBar0   := bar_index
+            peInitSL := useSl ? tickRound(peEntry * (1.0 - slPct / 100.0)) : 0.0
+            peSL     := peInitSL
+            peHW     := peEntry
+            peT1     := false
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Plots
+// ═════════════════════════════════════════════════════════════════════════════
+plot(showEma ? emaF : na, "Fast EMA", color.new(color.aqua, 0), 1)
+plot(showEma ? emaS : na, "Slow EMA", color.new(color.orange, 0), 2)
+plot(showSwing ? swingHigh : na, "Swing High", color.new(color.green, 40), 1, plot.style_stepline)
+plot(showSwing ? swingLow : na,  "Swing Low",  color.new(color.red, 40),   1, plot.style_stepline)
+
+// Data-window only: simulated position state
+plot(ceOpen ? ceEntry : na, "CE Entry Prem", display = display.data_window)
+plot(ceOpen ? ceSL : na,    "CE SL Prem",    display = display.data_window)
+plot(peOpen ? peEntry : na, "PE Entry Prem", display = display.data_window)
+plot(peOpen ? peSL : na,    "PE SL Prem",    display = display.data_window)
+
+// ── Labels mode ──────────────────────────────────────────────────────────────
+// Above bar: PE entry, then CE exits. Below bar: CE entry, then PE exits.
+useLabels = markerStyle == "Labels"
+entrySz   = sizeOf(entryTxtSz)
+exitSz    = sizeOf(exitTxtSz)
+
+exitLabel(int slot, bool above, string txt, color col) =>
+    float off = atrVal * (labelOffset + slot * stackGap)
+    label.new(bar_index, above ? high + off : low - off, txt, color = col, textcolor = color.white, style = above ? label.style_label_down : label.style_label_up, size = exitSz)
+
+if useLabels
+    int upSlot = 0
+    int dnSlot = 0
+    if buyCE
+        label.new(bar_index, low - atrVal * labelOffset, "BUY CE\n" + str.tostring(ceEntry, "#.##"), color = color.green, textcolor = color.white, style = label.style_label_up, size = entrySz)
+        dnSlot += 1
+    if buyPE
+        label.new(bar_index, high + atrVal * labelOffset, "BUY PE\n" + str.tostring(peEntry, "#.##"), color = color.red, textcolor = color.white, style = label.style_label_down, size = entrySz)
+        upSlot += 1
+    if showExits
+        if ceExSL
+            exitLabel(upSlot, true, "CE SL", color.maroon)
+            upSlot += 1
+        if ceExTSL
+            exitLabel(upSlot, true, "CE TSL", color.orange)
+            upSlot += 1
+        if ceExT1
+            exitLabel(upSlot, true, "CE T1", color.teal)
+            upSlot += 1
+        if ceExT2
+            exitLabel(upSlot, true, "CE T2", color.blue)
+            upSlot += 1
+        if ceExSma
+            exitLabel(upSlot, true, "CE SMA", color.purple)
+            upSlot += 1
+        if ceExEod
+            exitLabel(upSlot, true, "CE EOD", color.gray)
+            upSlot += 1
+        if peExSL
+            exitLabel(dnSlot, false, "PE SL", color.maroon)
+            dnSlot += 1
+        if peExTSL
+            exitLabel(dnSlot, false, "PE TSL", color.orange)
+            dnSlot += 1
+        if peExT1
+            exitLabel(dnSlot, false, "PE T1", color.teal)
+            dnSlot += 1
+        if peExT2
+            exitLabel(dnSlot, false, "PE T2", color.blue)
+            dnSlot += 1
+        if peExSma
+            exitLabel(dnSlot, false, "PE SMA", color.purple)
+            dnSlot += 1
+        if peExEod
+            exitLabel(dnSlot, false, "PE EOD", color.gray)
+            dnSlot += 1
+
+// ── Shapes mode ──────────────────────────────────────────────────────────────
+useShapes = markerStyle == "Shapes"
+ceExitAny = ceExSL or ceExTSL or ceExT2 or ceExSma or ceExEod
+peExitAny = peExSL or peExTSL or peExT2 or peExSma or peExEod
+plotshape(useShapes and buyCE, "Buy CE", shape.triangleup,   location.belowbar, color.green, text = "CE", size = size.small)
+plotshape(useShapes and buyPE, "Buy PE", shape.triangledown, location.abovebar, color.red,   text = "PE", size = size.small)
+plotshape(useShapes and showExits and ceExitAny, "CE Exit", shape.xcross, location.abovebar, color.orange, size = size.tiny)
+plotshape(useShapes and showExits and peExitAny, "PE Exit", shape.xcross, location.belowbar, color.orange, size = size.tiny)
+plotshape(useShapes and showExits and (ceExT1 or peExT1), "T1 Hit", shape.diamond, location.top, color.teal, size = size.tiny)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Alerts
+// ═════════════════════════════════════════════════════════════════════════════
+alertcondition(buyCE, "Buy CE", "AlgoBuy: BUY CE on {{ticker}} @ {{close}}")
+alertcondition(buyPE, "Buy PE", "AlgoBuy: BUY PE on {{ticker}} @ {{close}}")
+alertcondition(ceExitAny, "CE Exit", "AlgoBuy: EXIT CE on {{ticker}} @ {{close}}")
+alertcondition(peExitAny, "PE Exit", "AlgoBuy: EXIT PE on {{ticker}} @ {{close}}")
+alertcondition(ceExT1 or peExT1, "Target 1 Hit", "AlgoBuy: T1 hit on {{ticker}} @ {{close}}")

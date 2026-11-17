@@ -56,6 +56,11 @@ CACHE_DIR = os.path.join(BASE_DIR, "candle_cache")
 # a 1.5% target is a normal day's move for a daily bar but a rare one inside a
 # 5-minute window, where it mostly just times trades out before they resolve.
 TIMEFRAMES = {
+    "1minute": {
+        "unit": "minutes", "interval": 1, "chunk_days": 27,
+        "default_target": 0.2, "default_stop": 0.15,
+        "targets": [0.1, 0.15, 0.2, 0.3, 0.5], "stops": [0.1, 0.15, 0.25, 0.4],
+    },
     "5minute": {
         "unit": "minutes", "interval": 5, "chunk_days": 27,
         "default_target": 0.5, "default_stop": 0.3,

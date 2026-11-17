@@ -1,0 +1,395 @@
+// This work is licensed under a Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0) https://creativecommons.org/licenses/by-nc-sa/4.0/
+// Market structure detection derived from "Smart Money Concepts [LuxAlgo]" © LuxAlgo.
+// Adapted into CALL / PUT buy signals with stop loss, 3 targets, trade tracking and webhook alerts.
+
+//@version=5
+indicator('SMC Call/Put Signals', 'SMC CE/PE', overlay = true, max_labels_count = 500, max_lines_count = 500)
+//---------------------------------------------------------------------------------------------------------------------}
+//CONSTANTS & INPUTS
+//---------------------------------------------------------------------------------------------------------------------{
+BULLISH_LEG     = 1
+BEARISH_LEG     = 0
+
+BULLISH         = +1
+BEARISH         = -1
+
+GREEN           = #089981
+RED             = #F23645
+GRAY            = #878b94
+
+INTERNAL        = 'Internal'
+SWING           = 'Swing'
+BOTH            = 'Both'
+CHOCH           = 'CHoCH'
+BOS             = 'BOS'
+STRUCTURE       = 'Structure'
+ATR_SL          = 'ATR'
+
+TZ              = 'Asia/Kolkata'
+
+SIGNAL_GROUP    = 'Signals'
+RISK_GROUP      = 'Stop Loss & Targets'
+SESSION_GROUP   = 'Intraday Session (IST)'
+ALERT_GROUP     = 'Webhook Alerts'
+DISPLAY_GROUP   = 'Display'
+
+structureSourceInput    = input.string(INTERNAL,    'Structure',                    group = SIGNAL_GROUP,   options = [INTERNAL, SWING, BOTH], tooltip = 'Internal (short length) = more signals, faster entries\nSwing (long length) = fewer signals, bigger moves')
+eventInput              = input.string(BOTH,        'Break Type',                   group = SIGNAL_GROUP,   options = [CHOCH, BOS, BOTH], tooltip = 'CHoCH = change of character (reversal)\nBOS = break of structure (continuation)')
+internalLengthInput     = input.int(   5,           'Internal Length',              group = SIGNAL_GROUP,   minval = 2)
+swingsLengthInput       = input.int(   50,          'Swing Length',                 group = SIGNAL_GROUP,   minval = 10)
+swingTrendFilterInput   = input.bool(  true,        'Only trade with swing trend',  group = SIGNAL_GROUP,   tooltip = 'CALL only while swing structure is bullish, PUT only while bearish')
+emaFilterInput          = input.bool(  false,       'EMA Filter',                   group = SIGNAL_GROUP,   inline = 'ema')
+emaLengthInput          = input.int(   200,         '',                             group = SIGNAL_GROUP,   inline = 'ema', minval = 1)
+showStructureInput      = input.bool(  true,        'Show BOS/CHoCH Labels',        group = SIGNAL_GROUP)
+
+slModeInput             = input.string(STRUCTURE,   'Stop Loss',                    group = RISK_GROUP,     options = [STRUCTURE, ATR_SL], tooltip = 'Structure = beyond the last internal swing low (CALL) / high (PUT)\nATR = entry -/+ ATR x multiplier')
+atrLengthInput          = input.int(   14,          'ATR Length',                   group = RISK_GROUP,     minval = 1)
+atrMultInput            = input.float( 1.5,         'ATR SL Multiplier',            group = RISK_GROUP,     minval = 0.1, step = 0.1)
+slBufferInput           = input.float( 0.1,         'Structure SL Buffer (x ATR)',  group = RISK_GROUP,     minval = 0,   step = 0.05)
+minRiskInput            = input.float( 0.5,         'Min SL Distance (x ATR)',      group = RISK_GROUP,     minval = 0,   step = 0.1)
+maxRiskInput            = input.float( 3.0,         'Max SL Distance (x ATR)',      group = RISK_GROUP,     minval = 0.1, step = 0.1)
+t1Input                 = input.float( 1.0,         'Target 1 (R)',                 group = RISK_GROUP,     minval = 0.1, step = 0.5)
+t2Input                 = input.float( 2.0,         'Target 2 (R)',                 group = RISK_GROUP,     minval = 0.1, step = 0.5)
+t3Input                 = input.float( 3.0,         'Target 3 (R)',                 group = RISK_GROUP,     minval = 0.1, step = 0.5)
+breakevenInput          = input.bool(  true,        'Move SL to entry after T1',    group = RISK_GROUP)
+trailInput              = input.bool(  true,        'Move SL to T1 after T2',       group = RISK_GROUP)
+
+useSessionInput         = input.bool(  true,        'New Entries',                  group = SESSION_GROUP,  inline = 'sess')
+sessionInput            = input.session('0920-1500', '',                            group = SESSION_GROUP,  inline = 'sess')
+squareOffInput          = input.bool(  true,        'Square Off',                   group = SESSION_GROUP,  inline = 'sq')
+squareOffSessionInput   = input.session('1515-1530', '',                            group = SESSION_GROUP,  inline = 'sq')
+
+jsonAlertsInput         = input.bool(  false,       'Send JSON alerts (Any alert() function call)', group = ALERT_GROUP)
+secretInput             = input.string('',          'Webhook Secret',               group = ALERT_GROUP)
+instrumentInput         = input.string('',          'Instrument (blank = chart)',   group = ALERT_GROUP,    tooltip = 'e.g. NIFTY, BANKNIFTY. Blank uses the chart symbol root')
+sourceInput             = input.string('smc_signals', 'Source Tag',                 group = ALERT_GROUP)
+
+showLevelsInput         = input.bool(  true,        'Show Entry/SL/Target Lines',   group = DISPLAY_GROUP)
+showTableInput          = input.bool(  true,        'Show Dashboard',               group = DISPLAY_GROUP)
+
+//---------------------------------------------------------------------------------------------------------------------}
+//DATA STRUCTURES & VARIABLES
+//---------------------------------------------------------------------------------------------------------------------{
+// @type                            UDT representing a pivot point (swing point)
+type pivot
+    float currentLevel
+    float lastLevel
+    bool crossed
+    int barTime     = time
+    int barIndex    = bar_index
+
+// @type                            UDT representing trend bias
+type trend
+    int bias
+
+// @type                            UDT representing the open CALL/PUT trade
+// @field dir                       +1 CALL, -1 PUT, 0 flat
+// @field hits                      number of targets already reached
+type tradeState
+    int dir     = 0
+    float entry
+    float sl
+    float t1
+    float t2
+    float t3
+    float risk
+    int hits    = 0
+    int bar
+    line entryLine
+    line slLine
+    line t1Line
+    line t2Line
+    line t3Line
+
+// @type                            UDT representing closed trade statistics
+type tradeStats
+    int trades      = 0
+    int wins        = 0
+    int losses      = 0
+    float points    = 0.0
+    float rTotal    = 0.0
+
+var pivot swingHigh         = pivot.new(na, na, false)
+var pivot swingLow          = pivot.new(na, na, false)
+var pivot internalHigh      = pivot.new(na, na, false)
+var pivot internalLow       = pivot.new(na, na, false)
+var trend swingTrend        = trend.new(0)
+var trend internalTrend     = trend.new(0)
+var tradeState tr           = tradeState.new()
+var tradeStats st           = tradeStats.new()
+
+atrValue                    = ta.atr(atrLengthInput)
+emaValue                    = ta.ema(close, emaLengthInput)
+
+//---------------------------------------------------------------------------------------------------------------------}
+//MARKET STRUCTURE (from LuxAlgo SMC)
+//---------------------------------------------------------------------------------------------------------------------{
+// @function            Get the value of the current leg, it can be 0 (bearish) or 1 (bullish)
+leg(int size) =>
+    var currentLeg  = 0
+    newLegHigh      = high[size] > ta.highest(size)
+    newLegLow       = low[size]  < ta.lowest(size)
+
+    if newLegHigh
+        currentLeg := BEARISH_LEG
+    else if newLegLow
+        currentLeg := BULLISH_LEG
+    currentLeg
+
+// @function            store the latest swing/internal pivot high and low
+getCurrentStructure(int size, bool internal) =>
+    legChange = ta.change(leg(size))
+
+    if not na(legChange) and legChange != 0
+        bool isLow  = legChange == 1
+        pivot p     = isLow ? (internal ? internalLow : swingLow) : (internal ? internalHigh : swingHigh)
+
+        p.lastLevel     := p.currentLevel
+        p.currentLevel  := isLow ? low[size] : high[size]
+        p.crossed       := false
+        p.barTime       := time[size]
+        p.barIndex      := bar_index[size]
+
+// @function            draw line and label representing a structure break
+drawStructure(pivot p, string tag, color structureColor, bool internal, bool bullish) =>
+    line.new(p.barTime, p.currentLevel, time, p.currentLevel, xloc.bar_time, color = structureColor, style = internal ? line.style_dashed : line.style_solid)
+    label.new(math.round(0.5 * (p.barIndex + bar_index)), p.currentLevel, tag, xloc.bar_index, color = color(na), textcolor = structureColor, style = bullish ? label.style_label_down : label.style_label_up, size = internal ? size.tiny : size.small)
+
+// @function            detect BOS/CHoCH breaks of the stored pivots
+// @returns             [bullish break, is CHoCH, bearish break, is CHoCH]
+detectStructure(bool internal) =>
+    pivot hi    = internal ? internalHigh : swingHigh
+    pivot lo    = internal ? internalLow  : swingLow
+    trend t     = internal ? internalTrend : swingTrend
+
+    bullCross   = ta.crossover(close, hi.currentLevel)
+    bearCross   = ta.crossunder(close, lo.currentLevel)
+    show        = showStructureInput and (internal ? structureSourceInput != SWING : structureSourceInput != INTERNAL)
+
+    bool bullBreak = false
+    bool bullChoch = false
+    bool bearBreak = false
+    bool bearChoch = false
+
+    if bullCross and not hi.crossed and (internal ? internalHigh.currentLevel != swingHigh.currentLevel : true)
+        bullBreak   := true
+        bullChoch   := t.bias == BEARISH
+        hi.crossed  := true
+        t.bias      := BULLISH
+        if show
+            drawStructure(hi, bullChoch ? CHOCH : BOS, GREEN, internal, true)
+
+    if bearCross and not lo.crossed and (internal ? internalLow.currentLevel != swingLow.currentLevel : true)
+        bearBreak   := true
+        bearChoch   := t.bias == BULLISH
+        lo.crossed  := true
+        t.bias      := BEARISH
+        if show
+            drawStructure(lo, bearChoch ? CHOCH : BOS, RED, internal, false)
+
+    [bullBreak, bullChoch, bearBreak, bearChoch]
+
+//---------------------------------------------------------------------------------------------------------------------}
+//TRADE HELPERS
+//---------------------------------------------------------------------------------------------------------------------{
+fmt(float x) => str.tostring(x, format.mintick)
+
+reached(float level) => tr.dir == BULLISH ? high >= level : low <= level
+
+eventOk(bool isChoch) => eventInput == BOTH or (eventInput == CHOCH and isChoch) or (eventInput == BOS and not isChoch)
+
+extendLevels() =>
+    if showLevelsInput
+        tr.entryLine.set_x2(bar_index)
+        tr.slLine.set_x2(bar_index)
+        tr.t1Line.set_x2(bar_index)
+        tr.t2Line.set_x2(bar_index)
+        tr.t3Line.set_x2(bar_index)
+
+// @function            open a CALL (dir = 1) or PUT (dir = -1) trade at the close of the signal bar
+openTrade(int dir) =>
+    float risk = atrMultInput * atrValue
+
+    if slModeInput == STRUCTURE
+        float structureSl = dir == BULLISH ? internalLow.currentLevel : internalHigh.currentLevel
+        if not na(structureSl) and (dir == BULLISH ? structureSl < close : structureSl > close)
+            risk := math.abs(close - structureSl) + slBufferInput * atrValue
+
+    risk := math.max(minRiskInput * atrValue, math.min(maxRiskInput * atrValue, risk))
+
+    tr.dir      := dir
+    tr.entry    := close
+    tr.risk     := risk
+    tr.sl       := close - dir * risk
+    tr.t1       := close + dir * risk * t1Input
+    tr.t2       := close + dir * risk * t2Input
+    tr.t3       := close + dir * risk * t3Input
+    tr.hits     := 0
+    tr.bar      := bar_index
+
+    signalColor = dir == BULLISH ? GREEN : RED
+    tag         = (dir == BULLISH ? 'CALL BUY' : 'PUT BUY') + '\nEntry ' + fmt(tr.entry) + '\nSL ' + fmt(tr.sl) + '\nT1 ' + fmt(tr.t1) + '\nT2 ' + fmt(tr.t2) + '\nT3 ' + fmt(tr.t3)
+    label.new(bar_index, close, tag, yloc = dir == BULLISH ? yloc.belowbar : yloc.abovebar, color = signalColor, textcolor = color.white, style = dir == BULLISH ? label.style_label_up : label.style_label_down, size = size.small)
+
+    if showLevelsInput
+        tr.entryLine    := line.new(bar_index, tr.entry, bar_index, tr.entry, color = GRAY,  width = 1)
+        tr.slLine       := line.new(bar_index, tr.sl,    bar_index, tr.sl,    color = RED,   width = 2)
+        tr.t1Line       := line.new(bar_index, tr.t1,    bar_index, tr.t1,    color = GREEN, style = line.style_dashed)
+        tr.t2Line       := line.new(bar_index, tr.t2,    bar_index, tr.t2,    color = GREEN, style = line.style_dashed)
+        tr.t3Line       := line.new(bar_index, tr.t3,    bar_index, tr.t3,    color = GREEN, style = line.style_dashed)
+
+// @function            close the open trade and update statistics
+closeTrade(float exitPrice, string reason) =>
+    pnl         = (exitPrice - tr.entry) * tr.dir
+    st.trades   := st.trades + 1
+    st.points   := st.points + pnl
+    st.rTotal   := st.rTotal + pnl / tr.risk
+    if tr.hits >= 1 or pnl > 0
+        st.wins     := st.wins + 1
+    else
+        st.losses   := st.losses + 1
+
+    extendLevels()
+    label.new(bar_index, exitPrice, reason + ' ' + (pnl >= 0 ? '+' : '') + fmt(pnl), color = color(na), textcolor = pnl >= 0 ? GREEN : RED, style = label.style_label_left, size = size.tiny)
+    tr.dir := 0
+
+jsonPayload(string event) =>
+    instrument = instrumentInput == '' ? syminfo.root : instrumentInput
+    '{"secret":"' + secretInput + '","event":"' + event + '","instrument":"' + instrument + '","timeframe":"' + timeframe.period +
+     '","price":' + str.tostring(close) + ',"entry":' + str.tostring(tr.entry) + ',"stop_loss":' + str.tostring(tr.sl) +
+     ',"target_1":' + str.tostring(tr.t1) + ',"target_2":' + str.tostring(tr.t2) + ',"target_3":' + str.tostring(tr.t3) +
+     ',"risk_reward":' + str.tostring(t3Input) + ',"bar_status":"CONFIRMED","timestamp":"' + str.tostring(timenow, '#') + '","source":"' + sourceInput + '"}'
+
+//---------------------------------------------------------------------------------------------------------------------}
+//EXECUTION
+//---------------------------------------------------------------------------------------------------------------------{
+getCurrentStructure(swingsLengthInput, false)
+getCurrentStructure(internalLengthInput, true)
+
+[iBull, iBullChoch, iBear, iBearChoch] = detectStructure(true)
+[sBull, sBullChoch, sBear, sBearChoch] = detectStructure(false)
+
+useInternal     = structureSourceInput != SWING
+useSwing        = structureSourceInput != INTERNAL
+bullStructure   = (useInternal and iBull and eventOk(iBullChoch)) or (useSwing and sBull and eventOk(sBullChoch))
+bearStructure   = (useInternal and iBear and eventOk(iBearChoch)) or (useSwing and sBear and eventOk(sBearChoch))
+
+inSession       = not useSessionInput or not timeframe.isintraday or not na(time(timeframe.period, sessionInput, TZ))
+isSquareOff     = squareOffInput and timeframe.isintraday and not na(time(timeframe.period, squareOffSessionInput, TZ))
+
+callSignal      = bullStructure and (not swingTrendFilterInput or swingTrend.bias == BULLISH) and (not emaFilterInput or close > emaValue) and inSession and not isSquareOff
+putSignal       = bearStructure and (not swingTrendFilterInput or swingTrend.bias == BEARISH) and (not emaFilterInput or close < emaValue) and inSession and not isSquareOff
+
+if callSignal and putSignal
+    callSignal  := false
+    putSignal   := false
+
+bool t1Hit      = false
+bool t2Hit      = false
+bool t3Hit      = false
+bool slHit      = false
+bool trailHit   = false
+bool exitHit    = false
+bool callEntry  = false
+bool putEntry   = false
+
+// manage the open trade: stop first (conservative when SL and a target share a bar), then targets
+if tr.dir != 0 and bar_index > tr.bar
+    if reached(tr.sl)
+        if tr.hits == 0
+            slHit := true
+            closeTrade(tr.sl, 'SL')
+        else
+            trailHit := true
+            closeTrade(tr.sl, 'Trail SL')
+    else
+        if tr.hits < 1 and reached(tr.t1)
+            tr.hits := 1
+            t1Hit   := true
+            if breakevenInput
+                tr.sl := tr.entry
+        if tr.hits < 2 and reached(tr.t2)
+            tr.hits := 2
+            t2Hit   := true
+            if trailInput
+                tr.sl := tr.t1
+        if tr.hits < 3 and reached(tr.t3)
+            tr.hits := 3
+            t3Hit   := true
+            closeTrade(tr.t3, 'T3')
+
+    if tr.dir != 0
+        extendLevels()
+        if showLevelsInput
+            tr.slLine.set_y1(tr.sl)
+            tr.slLine.set_y2(tr.sl)
+
+if tr.dir != 0 and isSquareOff
+    exitHit := true
+    closeTrade(close, 'Square Off')
+
+// new entries, an opposite signal reverses the open trade
+if callSignal and tr.dir != BULLISH
+    if tr.dir == BEARISH
+        exitHit := true
+        closeTrade(close, 'Reverse')
+    openTrade(BULLISH)
+    callEntry := true
+
+if putSignal and tr.dir != BEARISH
+    if tr.dir == BULLISH
+        exitHit := true
+        closeTrade(close, 'Reverse')
+    openTrade(BEARISH)
+    putEntry := true
+
+plot(emaFilterInput ? emaValue : na, 'EMA', color = color.new(GRAY, 30))
+
+//---------------------------------------------------------------------------------------------------------------------}
+//DASHBOARD
+//---------------------------------------------------------------------------------------------------------------------{
+var table dashboard = table.new(position.top_right, 2, 9, bgcolor = color.new(#131722, 10), border_width = 1)
+
+if showTableInput and barstate.islast
+    positionText    = tr.dir == BULLISH ? 'CALL' : tr.dir == BEARISH ? 'PUT' : 'FLAT'
+    positionColor   = tr.dir == BULLISH ? GREEN : tr.dir == BEARISH ? RED : GRAY
+    open_           = tr.dir != 0
+    winRate         = st.trades > 0 ? 100.0 * st.wins / st.trades : 0.0
+
+    dashboard.cell(0, 0, 'Position',    text_color = color.white, text_size = size.small)
+    dashboard.cell(1, 0, positionText,  text_color = color.white, bgcolor = positionColor, text_size = size.small)
+    dashboard.cell(0, 1, 'Entry',       text_color = color.white, text_size = size.small)
+    dashboard.cell(1, 1, open_ ? fmt(tr.entry) : '-', text_color = color.white, text_size = size.small)
+    dashboard.cell(0, 2, 'Stop Loss',   text_color = color.white, text_size = size.small)
+    dashboard.cell(1, 2, open_ ? fmt(tr.sl) : '-', text_color = RED, text_size = size.small)
+    dashboard.cell(0, 3, 'Target 1',    text_color = color.white, text_size = size.small)
+    dashboard.cell(1, 3, open_ ? fmt(tr.t1) + (tr.hits >= 1 ? ' ✓' : '') : '-', text_color = GREEN, text_size = size.small)
+    dashboard.cell(0, 4, 'Target 2',    text_color = color.white, text_size = size.small)
+    dashboard.cell(1, 4, open_ ? fmt(tr.t2) + (tr.hits >= 2 ? ' ✓' : '') : '-', text_color = GREEN, text_size = size.small)
+    dashboard.cell(0, 5, 'Target 3',    text_color = color.white, text_size = size.small)
+    dashboard.cell(1, 5, open_ ? fmt(tr.t3) : '-', text_color = GREEN, text_size = size.small)
+    dashboard.cell(0, 6, 'Trades (W/L)', text_color = color.white, text_size = size.small)
+    dashboard.cell(1, 6, str.tostring(st.trades) + ' (' + str.tostring(st.wins) + '/' + str.tostring(st.losses) + ')', text_color = color.white, text_size = size.small)
+    dashboard.cell(0, 7, 'Win Rate',    text_color = color.white, text_size = size.small)
+    dashboard.cell(1, 7, str.tostring(winRate, '#.#') + '%', text_color = color.white, text_size = size.small)
+    dashboard.cell(0, 8, 'Net Pts / R', text_color = color.white, text_size = size.small)
+    dashboard.cell(1, 8, fmt(st.points) + ' / ' + str.tostring(st.rTotal, '#.##') + 'R', text_color = st.points >= 0 ? GREEN : RED, text_size = size.small)
+
+//---------------------------------------------------------------------------------------------------------------------}
+//ALERTS
+//---------------------------------------------------------------------------------------------------------------------{
+// one webhook per bar: an entry wins over an exit (the server squares off the opposite side on BUY/SELL)
+if jsonAlertsInput and barstate.isconfirmed
+    string event = callEntry ? 'BUY' : putEntry ? 'SELL' : slHit ? 'STOP_LOSS' : trailHit ? 'TRAILING_STOP' : exitHit ? 'EXIT' : t3Hit ? 'TARGET_3' : t2Hit ? 'TARGET_2' : t1Hit ? 'TARGET_1' : na
+    if not na(event)
+        alert(jsonPayload(event), alert.freq_once_per_bar_close)
+
+alertcondition(callEntry,           'CALL Buy',         'SMC: BUY CALL (CE) on {{ticker}} @ {{close}}')
+alertcondition(putEntry,            'PUT Buy',          'SMC: BUY PUT (PE) on {{ticker}} @ {{close}}')
+alertcondition(t1Hit,               'Target 1 Hit',     'SMC: Target 1 hit on {{ticker}} @ {{close}}')
+alertcondition(t2Hit,               'Target 2 Hit',     'SMC: Target 2 hit on {{ticker}} @ {{close}}')
+alertcondition(t3Hit,               'Target 3 Hit',     'SMC: Target 3 hit on {{ticker}} @ {{close}}')
+alertcondition(slHit or trailHit,   'Stop Loss Hit',    'SMC: Stop loss hit on {{ticker}} @ {{close}}')
+alertcondition(exitHit,             'Exit',             'SMC: Exit on {{ticker}} @ {{close}}')
+
+//---------------------------------------------------------------------------------------------------------------------}

@@ -1,0 +1,339 @@
+//@version=5
+// Trend Confluence CE/PE
+// CALL (CE) buy when Supertrend, EMA trend, VWAP, RSI and ADX all turn bullish together.
+// PUT (PE) buy when they all turn bearish together.
+// Each signal comes with a stop loss and 3 targets; trades are tracked on chart and sent as webhook alerts.
+indicator('Trend Confluence CE/PE', 'TC CE/PE', overlay = true, max_labels_count = 500, max_lines_count = 500)
+//---------------------------------------------------------------------------------------------------------------------}
+//CONSTANTS & INPUTS
+//---------------------------------------------------------------------------------------------------------------------{
+CALL            = +1
+PUT             = -1
+
+GREEN           = #089981
+RED             = #F23645
+GRAY            = #878b94
+BLUE            = #2962ff
+ORANGE          = #ff9800
+
+ST_SL           = 'Supertrend'
+ATR_SL          = 'ATR'
+
+TZ              = 'Asia/Kolkata'
+
+TREND_GROUP     = 'Trend'
+FILTER_GROUP    = 'Filters'
+RISK_GROUP      = 'Stop Loss & Targets'
+SESSION_GROUP   = 'Intraday Session (IST)'
+ALERT_GROUP     = 'Webhook Alerts'
+DISPLAY_GROUP   = 'Display'
+
+stFactorInput           = input.float( 3.0,         'Supertrend Factor',            group = TREND_GROUP,    minval = 0.5, step = 0.1)
+stLengthInput           = input.int(   10,          'Supertrend ATR Length',        group = TREND_GROUP,    minval = 1)
+emaFastInput            = input.int(   9,           'Fast EMA',                     group = TREND_GROUP,    minval = 1)
+emaSlowInput            = input.int(   21,          'Slow EMA',                     group = TREND_GROUP,    minval = 2)
+
+useVwapInput            = input.bool(  true,        'VWAP Filter',                  group = FILTER_GROUP,   tooltip = 'CALL only above VWAP, PUT only below VWAP')
+useRsiInput             = input.bool(  true,        'RSI Filter',                   group = FILTER_GROUP,   inline = 'rsi')
+rsiLengthInput          = input.int(   14,          'Length',                       group = FILTER_GROUP,   inline = 'rsi', minval = 2)
+rsiCallInput            = input.float( 55,          'CALL RSI >',                   group = FILTER_GROUP,   inline = 'rsi2', minval = 0, maxval = 100)
+rsiPutInput             = input.float( 45,          'PUT RSI <',                    group = FILTER_GROUP,   inline = 'rsi2', minval = 0, maxval = 100)
+useAdxInput             = input.bool(  true,        'ADX Filter',                   group = FILTER_GROUP,   inline = 'adx')
+adxMinInput             = input.float( 20,          'Min ADX',                      group = FILTER_GROUP,   inline = 'adx', minval = 0)
+adxLengthInput          = input.int(   14,          'ADX Length',                   group = FILTER_GROUP,   minval = 2)
+useVolumeInput          = input.bool(  false,       'Volume Filter',                group = FILTER_GROUP,   inline = 'vol', tooltip = 'Signal bar volume must exceed its 20-bar average x multiplier. Leave off for index charts without volume')
+volumeMultInput         = input.float( 1.2,         'x Avg',                        group = FILTER_GROUP,   inline = 'vol', minval = 0.1, step = 0.1)
+
+slModeInput             = input.string(ST_SL,       'Stop Loss',                    group = RISK_GROUP,     options = [ST_SL, ATR_SL], tooltip = 'Supertrend = initial SL at the Supertrend line\nATR = entry -/+ ATR x multiplier')
+atrLengthInput          = input.int(   14,          'ATR Length',                   group = RISK_GROUP,     minval = 1)
+atrMultInput            = input.float( 1.5,         'ATR SL Multiplier',            group = RISK_GROUP,     minval = 0.1, step = 0.1)
+minRiskInput            = input.float( 0.5,         'Min SL Distance (x ATR)',      group = RISK_GROUP,     minval = 0,   step = 0.1)
+maxRiskInput            = input.float( 2.5,         'Max SL Distance (x ATR)',      group = RISK_GROUP,     minval = 0.1, step = 0.1)
+t1Input                 = input.float( 1.0,         'Target 1 (R)',                 group = RISK_GROUP,     minval = 0.1, step = 0.5)
+t2Input                 = input.float( 2.0,         'Target 2 (R)',                 group = RISK_GROUP,     minval = 0.1, step = 0.5)
+t3Input                 = input.float( 3.0,         'Target 3 (R)',                 group = RISK_GROUP,     minval = 0.1, step = 0.5)
+breakevenInput          = input.bool(  true,        'Move SL to entry after T1',    group = RISK_GROUP)
+trailInput              = input.bool(  true,        'Trail SL with Supertrend',     group = RISK_GROUP)
+flipExitInput           = input.bool(  true,        'Exit on Supertrend flip',      group = RISK_GROUP)
+
+useSessionInput         = input.bool(  true,        'New Entries',                  group = SESSION_GROUP,  inline = 'sess')
+sessionInput            = input.session('0920-1500', '',                            group = SESSION_GROUP,  inline = 'sess')
+squareOffInput          = input.bool(  true,        'Square Off',                   group = SESSION_GROUP,  inline = 'sq')
+squareOffSessionInput   = input.session('1515-1530', '',                            group = SESSION_GROUP,  inline = 'sq')
+
+jsonAlertsInput         = input.bool(  false,       'Send JSON alerts (Any alert() function call)', group = ALERT_GROUP)
+secretInput             = input.string('',          'Webhook Secret',               group = ALERT_GROUP)
+instrumentInput         = input.string('',          'Instrument (blank = chart)',   group = ALERT_GROUP,    tooltip = 'e.g. NIFTY, BANKNIFTY. Blank uses the chart symbol root')
+sourceInput             = input.string('trend_confluence', 'Source Tag',            group = ALERT_GROUP)
+
+showIndicatorsInput     = input.bool(  true,        'Show Supertrend/EMA/VWAP',     group = DISPLAY_GROUP)
+showLevelsInput         = input.bool(  true,        'Show Entry/SL/Target Lines',   group = DISPLAY_GROUP)
+showTableInput          = input.bool(  true,        'Show Dashboard',               group = DISPLAY_GROUP)
+
+//---------------------------------------------------------------------------------------------------------------------}
+//DATA STRUCTURES & VARIABLES
+//---------------------------------------------------------------------------------------------------------------------{
+// @type                            UDT representing the open CALL/PUT trade
+// @field dir                       +1 CALL, -1 PUT, 0 flat
+// @field hits                      number of targets already reached
+type tradeState
+    int dir     = 0
+    float entry
+    float sl
+    float t1
+    float t2
+    float t3
+    float risk
+    int hits    = 0
+    int bar
+    line entryLine
+    line slLine
+    line t1Line
+    line t2Line
+    line t3Line
+
+// @type                            UDT representing closed trade statistics
+type tradeStats
+    int trades      = 0
+    int wins        = 0
+    int losses      = 0
+    float points    = 0.0
+    float rTotal    = 0.0
+
+var tradeState tr   = tradeState.new()
+var tradeStats st   = tradeStats.new()
+
+//---------------------------------------------------------------------------------------------------------------------}
+//INDICATORS
+//---------------------------------------------------------------------------------------------------------------------{
+[stLine, stDirection]       = ta.supertrend(stFactorInput, stLengthInput)
+stBullish                   = stDirection < 0
+emaFast                     = ta.ema(close, emaFastInput)
+emaSlow                     = ta.ema(close, emaSlowInput)
+vwapValue                   = ta.vwap(hlc3)
+rsiValue                    = ta.rsi(close, rsiLengthInput)
+[diPlus, diMinus, adxValue] = ta.dmi(adxLengthInput, adxLengthInput)
+atrValue                    = ta.atr(atrLengthInput)
+volumeAvg                   = ta.sma(volume, 20)
+
+//---------------------------------------------------------------------------------------------------------------------}
+//SIGNALS
+//---------------------------------------------------------------------------------------------------------------------{
+adxOk       = not useAdxInput or adxValue > adxMinInput
+volumeOk    = not useVolumeInput or volume > volumeAvg * volumeMultInput
+
+bullState   = stBullish and emaFast > emaSlow and close > emaFast and (not useVwapInput or close > vwapValue) and (not useRsiInput or rsiValue > rsiCallInput) and adxOk and volumeOk and diPlus > diMinus
+bearState   = not stBullish and emaFast < emaSlow and close < emaFast and (not useVwapInput or close < vwapValue) and (not useRsiInput or rsiValue < rsiPutInput) and adxOk and volumeOk and diMinus > diPlus
+
+inSession   = not useSessionInput or not timeframe.isintraday or not na(time(timeframe.period, sessionInput, TZ))
+isSquareOff = squareOffInput and timeframe.isintraday and not na(time(timeframe.period, squareOffSessionInput, TZ))
+
+// fire only on the first bar where every condition lines up
+callSignal  = bullState and not bullState[1] and inSession and not isSquareOff
+putSignal   = bearState and not bearState[1] and inSession and not isSquareOff
+
+stFlipUp    = stBullish and not stBullish[1]
+stFlipDown  = not stBullish and stBullish[1]
+
+//---------------------------------------------------------------------------------------------------------------------}
+//TRADE HELPERS
+//---------------------------------------------------------------------------------------------------------------------{
+fmt(float x) => str.tostring(x, format.mintick)
+
+reached(float level) => tr.dir == CALL ? high >= level : low <= level
+
+stopHit() => tr.dir == CALL ? low <= tr.sl : high >= tr.sl
+
+extendLevels() =>
+    if showLevelsInput
+        tr.entryLine.set_x2(bar_index)
+        tr.slLine.set_x2(bar_index)
+        tr.t1Line.set_x2(bar_index)
+        tr.t2Line.set_x2(bar_index)
+        tr.t3Line.set_x2(bar_index)
+
+// @function            open a CALL (dir = 1) or PUT (dir = -1) trade at the close of the signal bar
+openTrade(int dir) =>
+    float risk = atrMultInput * atrValue
+
+    if slModeInput == ST_SL and not na(stLine)
+        risk := math.abs(close - stLine)
+
+    risk := math.max(minRiskInput * atrValue, math.min(maxRiskInput * atrValue, risk))
+
+    tr.dir      := dir
+    tr.entry    := close
+    tr.risk     := risk
+    tr.sl       := close - dir * risk
+    tr.t1       := close + dir * risk * t1Input
+    tr.t2       := close + dir * risk * t2Input
+    tr.t3       := close + dir * risk * t3Input
+    tr.hits     := 0
+    tr.bar      := bar_index
+
+    signalColor = dir == CALL ? GREEN : RED
+    tag         = (dir == CALL ? 'CALL BUY (CE)' : 'PUT BUY (PE)') + '\nEntry ' + fmt(tr.entry) + '\nSL ' + fmt(tr.sl) + '\nT1 ' + fmt(tr.t1) + '\nT2 ' + fmt(tr.t2) + '\nT3 ' + fmt(tr.t3)
+    label.new(bar_index, close, tag, yloc = dir == CALL ? yloc.belowbar : yloc.abovebar, color = signalColor, textcolor = color.white, style = dir == CALL ? label.style_label_up : label.style_label_down, size = size.small)
+
+    if showLevelsInput
+        tr.entryLine    := line.new(bar_index, tr.entry, bar_index, tr.entry, color = GRAY,  width = 1)
+        tr.slLine       := line.new(bar_index, tr.sl,    bar_index, tr.sl,    color = RED,   width = 2)
+        tr.t1Line       := line.new(bar_index, tr.t1,    bar_index, tr.t1,    color = GREEN, style = line.style_dashed)
+        tr.t2Line       := line.new(bar_index, tr.t2,    bar_index, tr.t2,    color = GREEN, style = line.style_dashed)
+        tr.t3Line       := line.new(bar_index, tr.t3,    bar_index, tr.t3,    color = GREEN, style = line.style_dashed)
+
+// @function            close the open trade and update statistics
+closeTrade(float exitPrice, string reason) =>
+    pnl         = (exitPrice - tr.entry) * tr.dir
+    st.trades   := st.trades + 1
+    st.points   := st.points + pnl
+    st.rTotal   := st.rTotal + pnl / tr.risk
+    if tr.hits >= 1 or pnl > 0
+        st.wins     := st.wins + 1
+    else
+        st.losses   := st.losses + 1
+
+    extendLevels()
+    label.new(bar_index, exitPrice, reason + ' ' + (pnl >= 0 ? '+' : '') + fmt(pnl), color = color(na), textcolor = pnl >= 0 ? GREEN : RED, style = label.style_label_left, size = size.tiny)
+    tr.dir := 0
+
+jsonPayload(string event) =>
+    instrument = instrumentInput == '' ? syminfo.root : instrumentInput
+    '{"secret":"' + secretInput + '","event":"' + event + '","instrument":"' + instrument + '","timeframe":"' + timeframe.period +
+     '","price":' + str.tostring(close) + ',"entry":' + str.tostring(tr.entry) + ',"stop_loss":' + str.tostring(tr.sl) +
+     ',"target_1":' + str.tostring(tr.t1) + ',"target_2":' + str.tostring(tr.t2) + ',"target_3":' + str.tostring(tr.t3) +
+     ',"risk_reward":' + str.tostring(t3Input) + ',"bar_status":"CONFIRMED","timestamp":"' + str.tostring(timenow, '#') + '","source":"' + sourceInput + '"}'
+
+//---------------------------------------------------------------------------------------------------------------------}
+//EXECUTION
+//---------------------------------------------------------------------------------------------------------------------{
+bool t1Hit      = false
+bool t2Hit      = false
+bool t3Hit      = false
+bool slHit      = false
+bool trailHit   = false
+bool exitHit    = false
+bool callEntry  = false
+bool putEntry   = false
+
+// manage the open trade: stop first (conservative when SL and a target share a bar), then targets
+if tr.dir != 0 and bar_index > tr.bar
+    if stopHit()
+        if tr.hits == 0 and tr.sl == tr.entry - tr.dir * tr.risk
+            slHit := true
+            closeTrade(tr.sl, 'SL')
+        else
+            trailHit := true
+            closeTrade(tr.sl, 'Trail SL')
+    else
+        if tr.hits < 1 and reached(tr.t1)
+            tr.hits := 1
+            t1Hit   := true
+            if breakevenInput
+                tr.sl := tr.dir == CALL ? math.max(tr.sl, tr.entry) : math.min(tr.sl, tr.entry)
+        if tr.hits < 2 and reached(tr.t2)
+            tr.hits := 2
+            t2Hit   := true
+        if tr.hits < 3 and reached(tr.t3)
+            tr.hits := 3
+            t3Hit   := true
+            closeTrade(tr.t3, 'T3')
+
+// Supertrend flip against the trade closes it at the bar close
+if tr.dir != 0 and flipExitInput and bar_index > tr.bar and ((tr.dir == CALL and stFlipDown) or (tr.dir == PUT and stFlipUp))
+    exitHit := true
+    closeTrade(close, 'ST Flip')
+
+if tr.dir != 0 and isSquareOff
+    exitHit := true
+    closeTrade(close, 'Square Off')
+
+// trail the stop behind Supertrend (only ever tightens it)
+if tr.dir != 0 and trailInput and not na(stLine)
+    if tr.dir == CALL and stBullish
+        tr.sl := math.max(tr.sl, stLine)
+    if tr.dir == PUT and not stBullish
+        tr.sl := math.min(tr.sl, stLine)
+
+if tr.dir != 0
+    extendLevels()
+    if showLevelsInput
+        tr.slLine.set_y1(tr.sl)
+        tr.slLine.set_y2(tr.sl)
+
+// new entries, an opposite signal reverses the open trade
+if callSignal and tr.dir != CALL
+    if tr.dir == PUT
+        exitHit := true
+        closeTrade(close, 'Reverse')
+    openTrade(CALL)
+    callEntry := true
+
+if putSignal and tr.dir != PUT
+    if tr.dir == CALL
+        exitHit := true
+        closeTrade(close, 'Reverse')
+    openTrade(PUT)
+    putEntry := true
+
+//---------------------------------------------------------------------------------------------------------------------}
+//PLOTS
+//---------------------------------------------------------------------------------------------------------------------{
+plot(showIndicatorsInput and stBullish ? stLine : na,       'Supertrend Up',    color = GREEN,  style = plot.style_linebr, linewidth = 2)
+plot(showIndicatorsInput and not stBullish ? stLine : na,   'Supertrend Down',  color = RED,    style = plot.style_linebr, linewidth = 2)
+plot(showIndicatorsInput ? emaFast : na,                    'Fast EMA',         color = BLUE)
+plot(showIndicatorsInput ? emaSlow : na,                    'Slow EMA',         color = ORANGE)
+plot(showIndicatorsInput and useVwapInput and timeframe.isintraday ? vwapValue : na, 'VWAP', color = color.new(GRAY, 20), style = plot.style_circles, linewidth = 1)
+
+//---------------------------------------------------------------------------------------------------------------------}
+//DASHBOARD
+//---------------------------------------------------------------------------------------------------------------------{
+var table dashboard = table.new(position.top_right, 2, 10, bgcolor = color.new(#131722, 10), border_width = 1)
+
+if showTableInput and barstate.islast
+    positionText    = tr.dir == CALL ? 'CALL (CE)' : tr.dir == PUT ? 'PUT (PE)' : 'FLAT'
+    positionColor   = tr.dir == CALL ? GREEN : tr.dir == PUT ? RED : GRAY
+    open_           = tr.dir != 0
+    winRate         = st.trades > 0 ? 100.0 * st.wins / st.trades : 0.0
+    biasText        = bullState ? 'BULLISH' : bearState ? 'BEARISH' : stBullish ? 'Weak Bull' : 'Weak Bear'
+    biasColor       = bullState ? GREEN : bearState ? RED : GRAY
+
+    dashboard.cell(0, 0, 'Bias',        text_color = color.white, text_size = size.small)
+    dashboard.cell(1, 0, biasText,      text_color = color.white, bgcolor = biasColor, text_size = size.small)
+    dashboard.cell(0, 1, 'Position',    text_color = color.white, text_size = size.small)
+    dashboard.cell(1, 1, positionText,  text_color = color.white, bgcolor = positionColor, text_size = size.small)
+    dashboard.cell(0, 2, 'Entry',       text_color = color.white, text_size = size.small)
+    dashboard.cell(1, 2, open_ ? fmt(tr.entry) : '-', text_color = color.white, text_size = size.small)
+    dashboard.cell(0, 3, 'Stop Loss',   text_color = color.white, text_size = size.small)
+    dashboard.cell(1, 3, open_ ? fmt(tr.sl) : '-', text_color = RED, text_size = size.small)
+    dashboard.cell(0, 4, 'Target 1',    text_color = color.white, text_size = size.small)
+    dashboard.cell(1, 4, open_ ? fmt(tr.t1) + (tr.hits >= 1 ? ' ✓' : '') : '-', text_color = GREEN, text_size = size.small)
+    dashboard.cell(0, 5, 'Target 2',    text_color = color.white, text_size = size.small)
+    dashboard.cell(1, 5, open_ ? fmt(tr.t2) + (tr.hits >= 2 ? ' ✓' : '') : '-', text_color = GREEN, text_size = size.small)
+    dashboard.cell(0, 6, 'Target 3',    text_color = color.white, text_size = size.small)
+    dashboard.cell(1, 6, open_ ? fmt(tr.t3) : '-', text_color = GREEN, text_size = size.small)
+    dashboard.cell(0, 7, 'Trades (W/L)', text_color = color.white, text_size = size.small)
+    dashboard.cell(1, 7, str.tostring(st.trades) + ' (' + str.tostring(st.wins) + '/' + str.tostring(st.losses) + ')', text_color = color.white, text_size = size.small)
+    dashboard.cell(0, 8, 'Win Rate',    text_color = color.white, text_size = size.small)
+    dashboard.cell(1, 8, str.tostring(winRate, '#.#') + '%', text_color = color.white, text_size = size.small)
+    dashboard.cell(0, 9, 'Net Pts / R', text_color = color.white, text_size = size.small)
+    dashboard.cell(1, 9, fmt(st.points) + ' / ' + str.tostring(st.rTotal, '#.##') + 'R', text_color = st.points >= 0 ? GREEN : RED, text_size = size.small)
+
+//---------------------------------------------------------------------------------------------------------------------}
+//ALERTS
+//---------------------------------------------------------------------------------------------------------------------{
+// one webhook per bar: an entry wins over an exit (the server squares off the opposite side on BUY/SELL)
+if jsonAlertsInput and barstate.isconfirmed
+    string event = callEntry ? 'BUY' : putEntry ? 'SELL' : slHit ? 'STOP_LOSS' : trailHit ? 'TRAILING_STOP' : exitHit ? 'EXIT' : t3Hit ? 'TARGET_3' : t2Hit ? 'TARGET_2' : t1Hit ? 'TARGET_1' : na
+    if not na(event)
+        alert(jsonPayload(event), alert.freq_once_per_bar_close)
+
+alertcondition(callEntry,           'CALL Buy',         'TC: BUY CALL (CE) on {{ticker}} @ {{close}}')
+alertcondition(putEntry,            'PUT Buy',          'TC: BUY PUT (PE) on {{ticker}} @ {{close}}')
+alertcondition(t1Hit,               'Target 1 Hit',     'TC: Target 1 hit on {{ticker}} @ {{close}}')
+alertcondition(t2Hit,               'Target 2 Hit',     'TC: Target 2 hit on {{ticker}} @ {{close}}')
+alertcondition(t3Hit,               'Target 3 Hit',     'TC: Target 3 hit on {{ticker}} @ {{close}}')
+alertcondition(slHit or trailHit,   'Stop Loss Hit',    'TC: Stop loss hit on {{ticker}} @ {{close}}')
+alertcondition(exitHit,             'Exit',             'TC: Exit on {{ticker}} @ {{close}}')
+
+//---------------------------------------------------------------------------------------------------------------------}

@@ -1,0 +1,155 @@
+//@version=5
+strategy("Original Candle Pattern Strategy - CRUDE OIL",
+         overlay=true,
+         default_qty_type=strategy.percent_of_equity,
+         default_qty_value=100)
+
+// ============================================================================
+// ORIGINAL CANDLE PATTERN STRATEGY
+// Analyzes real candlestick patterns (no Heikin Ashi, pure price action)
+// ============================================================================
+
+// Settings
+show_doji = input(true, "Show Doji Patterns")
+show_engulfing = input(true, "Show Engulfing Patterns")
+show_hammer = input(true, "Show Hammer/Shooting Star")
+show_three_bar = input(true, "Show Three-Bar Patterns")
+min_volume_factor = input(1.2, "Min Volume Factor (vs MA)")
+
+// Calculate candle body and wicks
+body_size = math.abs(close - open)
+upper_wick = high - math.max(close, open)
+lower_wick = math.min(close, open) - low
+total_range = high - low
+
+// Volume analysis
+vol_ma = ta.sma(volume, 20)
+high_volume = volume > (vol_ma * min_volume_factor)
+
+// ============================================================================
+// PATTERN 1: DOJI (Indecision)
+// ============================================================================
+is_doji = body_size < (total_range * 0.1) and total_range > 0
+doji_bullish = is_doji and lower_wick > upper_wick
+doji_bearish = is_doji and upper_wick > lower_wick
+
+// ============================================================================
+// PATTERN 2: ENGULFING (Reversal)
+// ============================================================================
+bullish_engulfing = (close > open) and
+                    (close > open[1]) and
+                    (open < close[1]) and
+                    (body_size > body_size[1] * 1.5) and
+                    high_volume
+
+bearish_engulfing = (close < open) and
+                    (close < open[1]) and
+                    (open > close[1]) and
+                    (body_size > body_size[1] * 1.5) and
+                    high_volume
+
+// ============================================================================
+// PATTERN 3: HAMMER & SHOOTING STAR (Reversal at Support/Resistance)
+// ============================================================================
+hammer = (lower_wick > body_size * 2) and
+         (upper_wick < body_size * 0.5) and
+         (close > open) and
+         high_volume
+
+shooting_star = (upper_wick > body_size * 2) and
+                (lower_wick < body_size * 0.5) and
+                (close < open) and
+                high_volume
+
+// ============================================================================
+// PATTERN 4: THREE-BAR PATTERNS (Momentum)
+// ============================================================================
+three_bar_bullish = (close[2] > open[2]) and
+                    (close[1] > open[1]) and
+                    (close > open) and
+                    (close > close[1]) and
+                    (close[1] > close[2]) and
+                    high_volume
+
+three_bar_bearish = (close[2] < open[2]) and
+                    (close[1] < open[1]) and
+                    (close < open) and
+                    (close < close[1]) and
+                    (close[1] < close[2]) and
+                    high_volume
+
+// ============================================================================
+// SIGNALS & ENTRIES
+// ============================================================================
+
+buy_signal = (show_engulfing and bullish_engulfing) or
+             (show_hammer and hammer) or
+             (show_three_bar and three_bar_bullish) or
+             (show_doji and doji_bullish)
+
+sell_signal = (show_engulfing and bearish_engulfing) or
+              (show_hammer and shooting_star) or
+              (show_three_bar and three_bar_bearish) or
+              (show_doji and doji_bearish)
+
+// Entry conditions
+if buy_signal
+    strategy.entry("BUY", strategy.long, alert_message="🟢 BULLISH PATTERN DETECTED")
+
+if sell_signal
+    strategy.entry("SELL", strategy.short, alert_message="🔴 BEARISH PATTERN DETECTED")
+
+// Exit after 5 bars (manual override available)
+if strategy.position_size > 0
+    strategy.exit("EXIT", from_entry="BUY", after=5)
+
+if strategy.position_size < 0
+    strategy.exit("EXIT", from_entry="SELL", after=5)
+
+// ============================================================================
+// VISUAL INDICATORS
+// ============================================================================
+
+// Mark Doji patterns
+plotshape(show_doji and is_doji,
+          title="Doji",
+          location=location.abovebar,
+          shape=shape.cross,
+          color=color.gray,
+          size=size.small)
+
+// Mark Engulfing patterns
+plotshape(show_engulfing and bullish_engulfing,
+          title="Bullish Engulfing",
+          location=location.belowbar,
+          shape=shape.triangleup,
+          color=color.green,
+          size=size.small)
+
+plotshape(show_engulfing and bearish_engulfing,
+          title="Bearish Engulfing",
+          location=location.abovebar,
+          shape=shape.triangledown,
+          color=color.red,
+          size=size.small)
+
+// Mark Hammer & Shooting Star
+plotshape(show_hammer and hammer,
+          title="Hammer",
+          location=location.belowbar,
+          shape=shape.diamond,
+          color=color.blue,
+          size=size.tiny)
+
+plotshape(show_hammer and shooting_star,
+          title="Shooting Star",
+          location=location.abovebar,
+          shape=shape.diamond,
+          color=color.orange,
+          size=size.tiny)
+
+// ============================================================================
+// ALERTS (Manual Review Only - No Webhooks)
+// ============================================================================
+alertcondition(buy_signal, title="BUY Signal", message="✅ CRUDE OIL: Bullish pattern on {{interval}}")
+alertcondition(sell_signal, title="SELL Signal", message="❌ CRUDE OIL: Bearish pattern on {{interval}}")
