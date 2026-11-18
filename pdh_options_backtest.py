@@ -139,6 +139,9 @@ class Rules:
     sl_pct: float = 10.0
     tgt_pct: float = 20.0
     spot_stop_pct: float = 0.2
+    trail_pct: float = 0.0       # premium exits: trailing stop this % below the highest premium (0 = off)
+    trail_start_pct: float = 0.0 # ... once the premium is up this %
+    max_entries: int = 1         # buys per stock per day; >1 = re-buy after a stop-loss exit on a fresh break
 
 
 @dataclass
@@ -174,99 +177,116 @@ def simulate(sym, m5, d1, nifty_open_ok, r: Rules):
         if not (pdh > 0) or not (vol > 0):
             continue
         vol = max(0.15, vol * 1.1)
-        entry_i, spot = None, None
-        if r.entry == "tick":
-            below = o[s0] <= pdh
-            for i in range(s0, e0):
-                if tods[i] > time(15, 0):
-                    break
-                if below and h[i] > pdh:
-                    entry_i, spot = i, max(pdh, o[i])
-                    break
-                if l[i] <= pdh:
-                    below = True
-        else:
-            thr = pdh * (1 + r.buffer_pct / 100.0)
-            prev_close = o[s0]
-            for i in range(s0, e0):
-                if tods[i] > time(14, 55):
-                    break
-                if prev_close <= thr < c[i]:
-                    entry_i, spot = i, c[i]
-                    break
-                prev_close = c[i]
-        if entry_i is None:
-            continue
-        if r.volume_x:
-            if r.volume_mode == "bar":
-                ok = vol_avg[entry_i] > 0 and v[entry_i] >= r.volume_x * vol_avg[entry_i]
+        # first break of the day, then (optionally) re-entries after a stop-loss exit the same day
+        scan_from, below0, n_entries = s0, o[s0] <= pdh, 0
+        while True:
+            entry_i, spot = None, None
+            if r.entry == "tick":
+                below = below0
+                for i in range(scan_from, e0):
+                    if tods[i] > time(15, 0):
+                        break
+                    if below and h[i] > pdh:
+                        entry_i, spot = i, max(pdh, o[i])
+                        break
+                    if l[i] <= pdh:
+                        below = True
             else:
-                pb = entry_i - 1 if r.entry == "tick" else entry_i   # last bar fully known at entry
-                if pb < s0:
-                    ok = False      # first bar of the day: nothing completed yet
-                elif r.volume_mode == "rvol":
-                    ok = cum_avg[pb] > 0 and cum[pb] >= r.volume_x * cum_avg[pb]
+                thr = pdh * (1 + r.buffer_pct / 100.0)
+                prev_close = o[s0] if scan_from == s0 else c[scan_from - 1]
+                for i in range(scan_from, e0):
+                    if tods[i] > time(14, 55):
+                        break
+                    if prev_close <= thr < c[i]:
+                        entry_i, spot = i, c[i]
+                        break
+                    prev_close = c[i]
+            if entry_i is None:
+                break
+            if r.volume_x:
+                if r.volume_mode == "bar":
+                    ok = vol_avg[entry_i] > 0 and v[entry_i] >= r.volume_x * vol_avg[entry_i]
                 else:
-                    ok = vol_avg[pb] > 0 and v[pb] >= r.volume_x * vol_avg[pb]
-            if not ok:
-                continue
-        if r.nifty_up:
-            ref = entry_i - 1 if (r.nifty_strict and r.entry == "tick") else entry_i
-            if ref < s0 or not nifty_open_ok.get(pd.Timestamp(ts[ref]), False):
-                continue
-        t0 = pd.Timestamp(ts[entry_i])
-        expiry = pick_expiry(day, r.min_dte)
-        k = round(spot / strike_step(spot)) * strike_step(spot)
-        prem0 = float(call_price(spot, k, years_to(expiry, t0), vol))
-        if prem0 < r.min_premium:
-            continue
-        buy = prem0 * (1 + cost_side(prem0))
-        sl_p, tgt_p = prem0 * (1 - r.sl_pct / 100.0), prem0 * (1 + r.tgt_pct / 100.0)
-        spot_stop = pdh * (1 - r.spot_stop_pct / 100.0)
+                    pb = entry_i - 1 if r.entry == "tick" else entry_i   # last bar fully known at entry
+                    if pb < s0:
+                        ok = False      # first bar of the day: nothing completed yet
+                    elif r.volume_mode == "rvol":
+                        ok = cum_avg[pb] > 0 and cum[pb] >= r.volume_x * cum_avg[pb]
+                    else:
+                        ok = vol_avg[pb] > 0 and v[pb] >= r.volume_x * vol_avg[pb]
+                if not ok:
+                    break
+            if r.nifty_up:
+                ref = entry_i - 1 if (r.nifty_strict and r.entry == "tick") else entry_i
+                if ref < s0 or not nifty_open_ok.get(pd.Timestamp(ts[ref]), False):
+                    break
+            t0 = pd.Timestamp(ts[entry_i])
+            expiry = pick_expiry(day, r.min_dte)
+            k = round(spot / strike_step(spot)) * strike_step(spot)
+            prem0 = float(call_price(spot, k, years_to(expiry, t0), vol))
+            if prem0 < r.min_premium:
+                break
+            buy = prem0 * (1 + cost_side(prem0))
+            sl_p, tgt_p = prem0 * (1 - r.sl_pct / 100.0), prem0 * (1 + r.tgt_pct / 100.0)
+            spot_stop = pdh * (1 - r.spot_stop_pct / 100.0)
+            peak, trailing = prem0, False
 
-        # walk forward: entry bar close (tick entries) then following bars, until exit or expiry 15:15
-        exit_prem, reason, exit_ts = None, None, None
-        start = entry_i if r.entry == "tick" else entry_i + 1
-        j = start
-        while j < len(m5):
-            tj = pd.Timestamp(ts[j])
-            if days[j] > expiry:
-                break
-            yrs = years_to(expiry, tj)
-            last_bar = days[j] == expiry and tods[j] >= time(15, 10)
-            if j == entry_i:     # only the close is known to come after the tick entry
-                lo_s = hi_s = c[j]
-            else:
-                lo_s, hi_s = l[j], h[j]
-            p_lo, p_hi = (float(x) for x in call_price([lo_s, hi_s], k, yrs, vol))
-            if r.exit == "spot":
-                if lo_s <= spot_stop:
-                    s_exit = min(o[j], spot_stop) if j != entry_i else lo_s
-                    exit_prem, reason = float(call_price(s_exit, k, yrs, vol)), "SPOT_STOP"
-                elif p_hi >= tgt_p:
-                    p_open = float(call_price(o[j], k, yrs, vol)) if j != entry_i else tgt_p
-                    exit_prem, reason = max(tgt_p, p_open), "TARGET"
-            else:
-                if p_lo <= sl_p:
-                    p_open = float(call_price(o[j], k, yrs, vol)) if j != entry_i else sl_p
-                    exit_prem, reason = min(sl_p, p_open), "STOP_LOSS"
-                elif p_hi >= tgt_p:
-                    p_open = float(call_price(o[j], k, yrs, vol)) if j != entry_i else tgt_p
-                    exit_prem, reason = max(tgt_p, p_open), "TARGET"
-            if exit_prem is None and last_bar:
-                exit_prem, reason = float(call_price(c[j], k, yrs, vol)), "EXPIRY"
-            if exit_prem is not None:
-                exit_ts = tj
-                break
-            j += 1
-        if exit_prem is None:      # data ended (or expiry day missing): mark at last price seen
-            jj = min(j, len(m5) - 1)
-            exit_ts = pd.Timestamp(ts[jj])
-            exit_prem = float(call_price(c[jj], k, years_to(expiry, exit_ts), vol))
-            reason = "OPEN_AT_END"
-        sell = exit_prem * (1 - cost_side(exit_prem))
-        pnl = CAPITAL * (sell / buy - 1.0) - CHARGES
-        trades.append(Trade(sym, t0, exit_ts, prem0, exit_prem, reason, pnl))
+            # walk forward: entry bar close (tick entries) then following bars, until exit or expiry 15:15
+            exit_prem, reason, exit_ts = None, None, None
+            start = entry_i if r.entry == "tick" else entry_i + 1
+            j = start
+            while j < len(m5):
+                tj = pd.Timestamp(ts[j])
+                if days[j] > expiry:
+                    break
+                yrs = years_to(expiry, tj)
+                last_bar = days[j] == expiry and tods[j] >= time(15, 10)
+                if j == entry_i:     # only the close is known to come after the tick entry
+                    lo_s = hi_s = c[j]
+                else:
+                    lo_s, hi_s = l[j], h[j]
+                p_lo, p_hi = (float(x) for x in call_price([lo_s, hi_s], k, yrs, vol))
+                if r.exit == "spot":
+                    if lo_s <= spot_stop:
+                        s_exit = min(o[j], spot_stop) if j != entry_i else lo_s
+                        exit_prem, reason = float(call_price(s_exit, k, yrs, vol)), "SPOT_STOP"
+                    elif p_hi >= tgt_p:
+                        p_open = float(call_price(o[j], k, yrs, vol)) if j != entry_i else tgt_p
+                        exit_prem, reason = max(tgt_p, p_open), "TARGET"
+                else:
+                    if p_lo <= sl_p:
+                        p_open = float(call_price(o[j], k, yrs, vol)) if j != entry_i else sl_p
+                        exit_prem, reason = min(sl_p, p_open), ("TRAIL_STOP" if trailing else "STOP_LOSS")
+                    elif p_hi >= tgt_p:
+                        p_open = float(call_price(o[j], k, yrs, vol)) if j != entry_i else tgt_p
+                        exit_prem, reason = max(tgt_p, p_open), "TARGET"
+                    elif r.trail_pct > 0:
+                        # raise the stop from this bar's high; it applies from the next bar
+                        peak = max(peak, p_hi)
+                        if peak >= prem0 * (1 + r.trail_start_pct / 100.0):
+                            new_sl = peak * (1 - r.trail_pct / 100.0)
+                            if new_sl > sl_p:
+                                sl_p, trailing = new_sl, True
+                if exit_prem is None and last_bar:
+                    exit_prem, reason = float(call_price(c[j], k, yrs, vol)), "EXPIRY"
+                if exit_prem is not None:
+                    exit_ts = tj
+                    break
+                j += 1
+            if exit_prem is None:      # data ended (or expiry day missing): mark at last price seen
+                jj = min(j, len(m5) - 1)
+                exit_ts = pd.Timestamp(ts[jj])
+                exit_prem = float(call_price(c[jj], k, years_to(expiry, exit_ts), vol))
+                reason = "OPEN_AT_END"
+            sell = exit_prem * (1 - cost_side(exit_prem))
+            pnl = CAPITAL * (sell / buy - 1.0) - CHARGES
+            trades.append(Trade(sym, t0, exit_ts, prem0, exit_prem, reason, pnl))
+            n_entries += 1
+            if (n_entries < r.max_entries and reason in ("STOP_LOSS", "TRAIL_STOP", "SPOT_STOP")
+                    and j < len(m5) and days[j] == day and tods[j] <= time(15, 0)):
+                scan_from, below0 = j + 1, l[j] <= pdh     # needs a fresh break: back at/below PDH, then above
+                continue
+            break
     return trades
 
 
@@ -323,6 +343,10 @@ COMBOS = [
     Rules("F. B + spot stop, TGT40", entry="close5", min_premium=10, min_dte=7, volume_x=1.5, nifty_up=True, exit="spot", tgt_pct=40),
     Rules("LIVE from 18 Nov: rvol2, prem10, NIFTY up, spot stop, TGT40", volume_x=2.0, min_premium=10, nifty_up=True,
           exit="spot", spot_stop_pct=0.2, tgt_pct=40),
+    Rules("LIVE from 18 Nov PM: filters + SL20/TGT20 + trail 10% after +10%", volume_x=2.0, min_premium=10,
+          nifty_up=True, sl_pct=20, tgt_pct=20, trail_pct=10, trail_start_pct=10),
+    Rules("LIVE from 18 Nov eve: filters + SL10/TGT20 + trail10/+10 + re-entry after SL (max 3)", volume_x=2.0,
+          min_premium=10, nifty_up=True, sl_pct=10, tgt_pct=20, trail_pct=10, trail_start_pct=10, max_entries=3),
 ]
 
 
