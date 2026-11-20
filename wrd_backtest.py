@@ -136,10 +136,18 @@ def summarise(t: pd.DataFrame) -> dict:
     t = t.sort_values("exit_date")
     eq = t["pnl"].cumsum()
     wins, losses = t.loc[t["pnl"] > 0, "pnl"].sum(), -t.loc[t["pnl"] <= 0, "pnl"].sum()
+    ev = pd.concat([pd.Series(1, index=pd.to_datetime(t["entry_date"])),
+                    pd.Series(-1, index=pd.to_datetime(t["exit_date"]) + pd.Timedelta(days=1))]).sort_index()
+    peak_open = int(ev.groupby(level=0).sum().cumsum().max())
+    dd = eq - eq.cummax()
+    dd_end = t["exit_date"].iloc[int(dd.to_numpy().argmin())]
+    dd_start = t["exit_date"].iloc[int(eq.iloc[:int(dd.to_numpy().argmin()) + 1].to_numpy().argmax())]
     return dict(trades=len(t), win_pct=round((t["pnl"] > 0).mean() * 100, 1),
                 avg_ret_pct=round(t["ret_pct"].mean(), 2), avg_R=round(t["r_mult"].mean(), 2),
                 pf=round(wins / losses, 2) if losses else np.inf, net_pnl=round(t["pnl"].sum()),
-                max_dd=round((eq - eq.cummax()).min()), avg_days=round(t["days"].mean(), 1))
+                max_dd=round(min(dd.min(), 0)), dd_from=dd_start, dd_to=dd_end,
+                peak_open=peak_open, capital_needed=round(peak_open * CAPITAL),
+                avg_days=round(t["days"].mean(), 1))
 
 
 def forward_returns(frames: dict[str, pd.DataFrame], horizons=(1, 3, 5, 10)) -> pd.DataFrame:
@@ -170,6 +178,8 @@ def main():
     ap.add_argument("--hold", type=int, help="max holding days")
     ap.add_argument("--cost", type=float, default=0.25, help="round-trip cost %% of turnover (default 0.25)")
     ap.add_argument("--min-vol", type=float, default=10_000)
+    ap.add_argument("--from", dest="start", help="only trades entered on/after YYYY-MM-DD")
+    ap.add_argument("--to", dest="end", help="only trades entered on/before YYYY-MM-DD")
     ap.add_argument("--scan", action="store_true", help="list stocks passing on the latest cached days")
     a = ap.parse_args()
 
@@ -206,6 +216,10 @@ def main():
     for entry, stop, tr, hold in grid:
         trades = [x for s, d in frames.items() for x in simulate(d, s, entry, stop, tr, hold, a.cost)]
         t = pd.DataFrame(trades)
+        if not t.empty and a.start:
+            t = t[pd.to_datetime(t["entry_date"]) >= pd.Timestamp(a.start)]
+        if not t.empty and a.end:
+            t = t[pd.to_datetime(t["entry_date"]) <= pd.Timestamp(a.end)]
         sm = summarise(t)
         rows.append(dict(entry=entry, stop=stop, target_R=tr, hold=hold, **sm))
         if not t.empty and (best is None or sm["net_pnl"] > best[0]["net_pnl"]):
