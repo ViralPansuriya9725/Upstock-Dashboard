@@ -10,7 +10,8 @@ No look-ahead: every signal is judged at a completed 5-min bar's close and enter
 close; relative volume uses the day's volume up to and including that bar vs the average of
 the last 10 sessions at the same time.
 
-Usage:  venv/bin/python hv_options_backtest.py
+Usage:  venv/bin/python hv_options_backtest.py          all entry rules
+        venv/bin/python hv_options_backtest.py --live   the dashboard's HV_ORB settings (intraday, no trailing)
 """
 
 from __future__ import annotations
@@ -50,6 +51,7 @@ class Rule:
     trail_pct: float = 10.0
     trail_start_pct: float = 10.0
     sides: str = "both"          # "both", "CE", "PE"
+    intraday: bool = False       # square off at 15:15 the same day (the live intraday-only rule)
 
 
 def signals(m5: pd.DataFrame, prev_close: pd.Series, r: Rule):
@@ -144,6 +146,8 @@ def simulate(sym, m5, d1, nifty_side, r: Rule):
                         sl_p, trailing = new_sl, True
             if exit_prem is None and days[j] == expiry and tods[j] >= time(15, 10):
                 exit_prem, reason = float(option_price(kind, c[j], k, yrs, vol)), "EXPIRY"
+            if exit_prem is None and r.intraday and (days[j] != d or tods[j] >= time(15, 10)):
+                exit_prem, reason = float(option_price(kind, c[j], k, yrs, vol)), "EOD_CLOSE"
             if exit_prem is not None:
                 exit_ts = tj
                 break
@@ -169,6 +173,16 @@ for x in (1.5, 2.0, 3.0):
     ]
 
 
+# HV_ORB as the dashboard runs it: opening-range break + NIFTY same way, no trailing stop,
+# squared off at 15:15 (intraday only). Old defaults vs the new 1.75x / target 20% / SL 10%.
+LIVE_RULES = [
+    Rule("live old: 3x SL20 TGT40", "orb", rvol=3.0, nifty=True, sl_pct=20, tgt_pct=40, trail_pct=0, intraday=True),
+    Rule("live new: 1.75x SL10 TGT20", "orb", rvol=1.75, nifty=True, sl_pct=10, tgt_pct=20, trail_pct=0, intraday=True),
+    Rule("1.75x SL20 TGT40", "orb", rvol=1.75, nifty=True, sl_pct=20, tgt_pct=40, trail_pct=0, intraday=True),
+    Rule("3x SL10 TGT20", "orb", rvol=3.0, nifty=True, sl_pct=10, tgt_pct=20, trail_pct=0, intraday=True),
+]
+
+
 def main(rules=None):
     syms = symbols()
     data = {s: d for s in syms if (d := load(s)) is not None}
@@ -191,10 +205,11 @@ def main(rules=None):
               f"  PF {row.get('profit_factor')}  halves {row.get('pnl_oct_apr')}/{row.get('pnl_apr_oct')}"
               f"  CE {row.get('calls_pnl')} PE {row.get('puts_pnl')}  DD {row.get('max_drawdown')}", flush=True)
     out = pd.DataFrame(rows)
-    out.to_csv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "hv_options_backtest_results.csv"), index=False)
+    name = "hv_options_backtest_live_results.csv" if rules is LIVE_RULES else "hv_options_backtest_results.csv"
+    out.to_csv(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), index=False)
     return out, all_tr
 
 
 if __name__ == "__main__":
-    main()
+    main(LIVE_RULES if "--live" in sys.argv else None)
     sys.exit(0)
