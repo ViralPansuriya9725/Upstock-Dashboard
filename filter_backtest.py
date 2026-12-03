@@ -39,6 +39,8 @@ class F:
     put_nifty: bool = False       # puts only while NIFTY is below its open
     open_check: bool = True       # drop a first-bar break that is back inside the level by 09:20
     min_premium: float = 10.0
+    calls: bool = True            # take PDH calls at all
+    call_after: time = time(9, 15)  # earliest call entry
 
 
 def simulate(sym, m5, d1, nifty_side, f: F):
@@ -81,6 +83,8 @@ def simulate(sym, m5, d1, nifty_side, f: F):
             spot, pb, start = c[i], i, i + 1      # bought at 09:20 on the first bar's volume
         else:
             pb, start = i - 1, i
+        if kind == "CE" and (not f.calls or tods[pb if i == s0 else i] < f.call_after):
+            continue
         need = f.call_rvol if kind == "CE" else f.put_rvol
         if need and not (cum_avg[pb] > 0 and cum[pb] >= need * cum_avg[pb]):
             continue
@@ -150,7 +154,16 @@ VARIANTS = [
 ]
 
 
-def main():
+CALLS_OFF = [
+    LIVE,
+    replace(LIVE, name="PDH calls off (puts only)", calls=False),
+    replace(LIVE, name="calls from 10:00", call_after=time(10, 0)),
+    replace(LIVE, name="calls from 10:30", call_after=time(10, 30)),
+    replace(LIVE, name="calls 3x, from 10:00", call_rvol=3.0, call_after=time(10, 0)),
+]
+
+
+def main(variants=None):
     data = {s: d for s in symbols() if (d := load(s)) is not None}
     nf = pd.read_csv(os.path.join(CACHE, f"NIFTY_5minute_{RANGE}.csv"))
     nf["timestamp"] = pd.to_datetime(nf["timestamp"])
@@ -158,7 +171,7 @@ def main():
     nifty_side = dict(zip(nf["timestamp"], np.sign(nf["close"] - nf["day_open"]).astype(int)))
     print(f"{len(data)} stocks loaded", flush=True)
     rows = []
-    for f in VARIANTS:
+    for f in variants or VARIANTS:
         tr = [t for s, (m5, d1) in data.items() for t in simulate(s, m5, d1, nifty_side, f)]
         row = summarise(f.name, tr)
         for side in ("CE", "PE"):
@@ -170,8 +183,9 @@ def main():
               f"PF {row.get('profit_factor')} DD {row.get('max_drawdown')} halves {row.get('pnl_oct_apr')}/{row.get('pnl_apr_oct')} "
               f"months {row.get('months_up')} | CE {row['CE_trades']} {row['CE_pnl']:,} ({row['CE_win']}%) "
               f"PE {row['PE_trades']} {row['PE_pnl']:,} ({row['PE_win']}%)", flush=True)
-    pd.DataFrame(rows).to_csv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "filter_backtest_results.csv"), index=False)
+    name = "filter_backtest_calls_off.csv" if variants is CALLS_OFF else "filter_backtest_results.csv"
+    pd.DataFrame(rows).to_csv(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), index=False)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(CALLS_OFF if "--calls-off" in sys.argv else None))
