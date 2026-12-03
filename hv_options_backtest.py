@@ -45,6 +45,8 @@ class Rule:
     move_pct: float = 1.0        # for "move": day change vs previous close
     start: time = time(9, 30)    # earliest signal bar close
     nifty: bool = False          # calls only while NIFTY is above its open, puts only while below
+    nifty_calls: bool = True     # with nifty on: apply the NIFTY rule to calls
+    nifty_puts: bool = True      # with nifty on: apply the NIFTY rule to puts
     min_premium: float = 10.0
     sl_pct: float = 10.0
     tgt_pct: float = 20.0
@@ -109,7 +111,8 @@ def simulate(sym, m5, d1, nifty_side, r: Rule):
         vol = max(0.15, vol * 1.1)
         hits = np.flatnonzero(sig[s0:e0]) + s0
         if r.nifty:
-            hits = [i for i in hits if nifty_side.get(pd.Timestamp(ts[i]), 0) == sig[i]]
+            hits = [i for i in hits if not (r.nifty_calls if sig[i] > 0 else r.nifty_puts)
+                    or nifty_side.get(pd.Timestamp(ts[i]), 0) == sig[i]]
         if len(hits) == 0:
             continue
         i = hits[0]                                  # one trade per stock per day: the first signal
