@@ -26,7 +26,7 @@ def expiry(t, min_days):
 def run(mins, sl=None, min_days=3, last_entry=time(15, 0), start=time(9, 15), confirm=0, terminal=False):
     """terminal=True: the Paper Trading Terminal's exits - SL 10%, at +10% book half and move the stop to
     cost, trail 10% below the peak, exit all at +20%."""
-    if terminal:
+    if terminal is True:
         sl = 10
     b = m1.resample(f"{mins}min", origin="start_day", offset="15min").agg(
         {"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
@@ -56,7 +56,9 @@ def run(mins, sl=None, min_days=3, last_entry=time(15, 0), start=time(9, 15), co
                 if not pos.get("half") and hi >= pos["p0"] * 1.10:
                     pos["half"] = True; close(pos, pos["p0"] * 1.10, t, "HALF", 0.5)
                     pos["sl"] = max(pos["sl"], pos["p0"])
-                if hi >= pos["p0"] * 1.20:
+                if terminal == "half":
+                    pass
+                elif hi >= pos["p0"] * 1.20:
                     close(pos, pos["p0"] * 1.20, t, "TARGET"); pos = None
                 elif hi >= pos["p0"] * 1.10:
                     pos["sl"] = max(pos["sl"], hi * 0.90)
@@ -96,6 +98,7 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "terminal":
         show(f"{mins}m from 10:00 SL30", run(mins, sl=30, start=time(10, 0)))
         show(f"{mins}m terminal rules", run(mins, start=time(10, 0), terminal=True))
         show(f"{mins}m terminal from 09:15", run(mins, terminal=True))
+        show(f"{mins}m SL30 + half at +10%", run(mins, sl=30, start=time(10, 0), terminal="half"))
     sys.exit()
 
 for mins in (3, 5, 15):
