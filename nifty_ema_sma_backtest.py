@@ -23,7 +23,7 @@ def expiry(t, min_days):
         d += timedelta(days=1)
 
 
-def run(mins, sl=None, min_days=3, last_entry=time(15, 0), start=time(9, 15), confirm=0, terminal=False):
+def run(mins, sl=None, min_days=3, last_entry=time(15, 0), start=time(9, 15), confirm=0, terminal=False, slow=18):
     """terminal=True: the Paper Trading Terminal's exits - SL 10%, at +10% book half and move the stop to
     cost, trail 10% below the peak, exit all at +20%."""
     if terminal is True:
@@ -31,7 +31,7 @@ def run(mins, sl=None, min_days=3, last_entry=time(15, 0), start=time(9, 15), co
     b = m1.resample(f"{mins}min", origin="start_day", offset="15min").agg(
         {"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
     b = b[(b.index.time >= time(9, 15)) & (b.index.time < time(15, 30))]
-    c = b["close"]; ema = c.ewm(span=9, adjust=False).mean(); sma = c.rolling(18).mean()
+    c = b["close"]; ema = c.ewm(span=9, adjust=False).mean(); sma = c.rolling(slow).mean()
     diff = (ema - sma).to_numpy(); ts = b.index; o, h, l, cl = (b[k].to_numpy() for k in ("open", "high", "low", "close"))
     tr, pos = [], None
     def P(kind, spot, p, t):
@@ -43,7 +43,7 @@ def run(mins, sl=None, min_days=3, last_entry=time(15, 0), start=time(9, 15), co
         p["left"] = p.get("left", 1.0) - q
         tr.append(dict(t=p["t"], x=t, why=why, kind=p["kind"], pnl=(sell - p["buy"]) * LOT * q - CHG * frac,
                        part=frac < 1))
-    for i in range(19, len(b)):
+    for i in range(slow + 1, len(b)):
         t = ts[i].to_pydatetime(); end = t + timedelta(minutes=mins)
         if pos and pos["t"].date() != t.date():
             close(pos, P(pos["kind"], o[i], pos, t), t, "EOD"); pos = None
@@ -92,6 +92,15 @@ def show(name, tr):
           f"PF {w.sum()/-ls.sum():.2f} DD Rs{(eq-np.maximum.accumulate(eq)).min():>9,.0f} months+ {sum(v>0 for v in mon.values())}/{len(mon)} "
           f"{dict(collections.Counter(t['why'] for t in tr))}", flush=True)
 
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "50":    # EMA 9 / SMA 50
+    for mins in (3, 5, 15, 30):
+        show(f"{mins}m 9/18 reverse", run(mins))
+        show(f"{mins}m 9/50 reverse", run(mins, slow=50))
+        show(f"{mins}m 9/50 + SL20", run(mins, sl=20, slow=50))
+        show(f"{mins}m 9/50 + SL30", run(mins, sl=30, slow=50))
+        show(f"{mins}m 9/50 terminal rules", run(mins, terminal=True, slow=50))
+    sys.exit()
 
 if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "terminal":
     for mins in (5, 15, 30):
